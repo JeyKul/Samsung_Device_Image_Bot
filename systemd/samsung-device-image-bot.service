@@ -1,0 +1,23 @@
+# Installed by ./install.sh, which fills in @USER@ and @DIR@
+[Unit]
+Description=Samsung Device Image Telegram bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@DIR@
+ExecStart=@DIR@/target/release/samsung-device-image-bot
+Restart=on-failure
+RestartSec=10
+
+# the bot only needs the network and its own folder (for the database)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@DIR@
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

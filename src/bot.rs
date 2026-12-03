@@ -1,0 +1,555 @@
+//! Commands, colour buttons and the daily watcher
+
+use crate::db::{Db, State};
+use crate::samsung::{colour_in_code, looks_generic, pick, valid_model, Colours, Samsung, NO_COLOUR};
+use crate::telegram::{esc, Telegram};
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub struct Config {
+    pub admins: Vec<i64>,
+    pub public: bool,
+    pub check_every: Duration,
+    /// Where new devices and image changes are posted (a channel); else the admins
+    pub channel: Option<i64>,
+    /// Model number patterns for the device finder: # = generation, ? = variant digit
+    pub discover: Vec<String>,
+}
+
+pub struct Bot {
+    pub tg: Telegram,
+    pub samsung: Samsung,
+    pub db: Db,
+    pub cfg: Config,
+}
+
+const HELP: &str = "<b>Samsung Device Image</b>\n\
+Official product images from Samsung's servers, as Samsung's own apps show them.\n\n\
+Send a model number, or:\n\
+/image <code>SM-S928B</code> – images and colours (also <code>/image SM-S928B ZT</code>)\n\
+/watch <code>SM-S958B</code> – message this chat when its images change\n\
+/unwatch <code>SM-S958B</code> – stop that\n\
+/list – what this chat watches\n\
+/check – check this chat's watched models now\n\n\
+Galaxy phones, tablets and wearables: the model number (<code>SM-T970</code>). A full product code \
+(<code>SM-S918BZKWXSP</code>) opens in the device's own colour.\n\
+Galaxy Books, SmartTags, TVs and appliances: the full product code from the label or box \
+(<code>NP960XFG-KA1US</code>, <code>EI-T5600BBEGEU</code>, <code>RF23A9771SR/AA</code>).";
+
+const ADMIN_HELP: &str = "\n\n<b>Admin</b>\n\
+/allow <code>ID</code> – let a user or group use the bot (in a group: /allow alone)\n\
+/disallow <code>ID</code> – take that back (its watches go too)\n\
+/users – who is allowed\n\
+/checkall – run the daily check now\n\
+/discover – look for new devices now\n\
+/stats – watch counts";
+
+fn unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn colours_line(codes: &[&String]) -> String {
+    codes.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+impl Bot {
+    fn is_admin(&self, user: i64) -> bool {
+        self.cfg.admins.contains(&user)
+    }
+
+    fn may_use(&self, chat: i64, user: i64) -> bool {
+        self.cfg.public || self.is_admin(user) || self.db.is_allowed(chat).unwrap_or(false)
+    }
+
+    pub async fn handle(self: &Arc<Self>, u: Value) -> Result<()> {
+        if let Some(m) = u.get("message") {
+            self.on_message(m).await
+        } else if let Some(q) = u.get("callback_query") {
+            self.on_callback(q).await
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn on_message(self: &Arc<Self>, m: &Value) -> Result<()> {
+        let chat = m["chat"]["id"].as_i64().context("no chat")?;
+        let user = m["from"]["id"].as_i64().unwrap_or(0);
+        let private = m["chat"]["type"] == "private";
+        let Some(text) = m["text"].as_str() else { return Ok(()) };
+        let text = text.trim();
+
+        let (cmd, args) = match text.strip_prefix('/') {
+            Some(rest) => {
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let cmd = parts.next().unwrap_or("").split('@').next().unwrap_or("").to_lowercase();
+                (cmd, parts.next().unwrap_or("").trim().to_string())
+            }
+            // a bare model number in a private chat
+            None if private && !text.contains(char::is_whitespace) => ("image".to_string(), text.to_string()),
+            None => return Ok(()),
+        };
+
+        if !self.may_use(chat, user) {
+            if private || cmd == "start" {
+                let who = if private { "you" } else { "this group" };
+                self.tg
+                    .send_message(chat, &format!("This bot is private. Ask its owner to add {who}: <code>/allow {chat}</code>"), None)
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        let admin = self.is_admin(user);
+        let model_arg = || args.split_whitespace().next().unwrap_or("").to_uppercase();
+        match cmd.as_str() {
+            "start" | "help" => {
+                let text = if admin { format!("{HELP}{ADMIN_HELP}") } else { HELP.to_string() };
+                self.tg.send_message(chat, &text, None).await
+            }
+            "image" | "i" => {
+                let model = model_arg();
+                let colour = args.split_whitespace().nth(1).map(str::to_uppercase);
+                self.show(chat, &model, colour.as_deref(), None).await
+            }
+            "watch" | "w" => self.watch(chat, &model_arg()).await,
+            "unwatch" | "u" => {
+                let model = model_arg();
+                let text = if self.db.unwatch(chat, &model)? {
+                    format!("Stopped watching <code>{}</code>.", esc(&model))
+                } else {
+                    format!("This chat doesn't watch <code>{}</code>.", esc(&model))
+                };
+                self.tg.send_message(chat, &text, None).await
+            }
+            "list" | "l" => self.list(chat).await,
+            "check" => {
+                let models = self.db.watched_by(chat)?;
+                if models.is_empty() {
+                    return self.tg.send_message(chat, "This chat watches nothing yet. Try /watch <code>SM-S958B</code>.", None).await;
+                }
+                self.tg.send_message(chat, "Checking…", None).await?;
+                let changed = self.check(&models).await;
+                if changed == 0 {
+                    self.tg.send_message(chat, "No changes.", None).await?;
+                }
+                Ok(())
+            }
+            "allow" | "disallow" | "users" | "checkall" | "discover" | "stats" if !admin => Ok(()),
+            "discover" => {
+                self.tg.send_message(chat, "Looking for new devices…", None).await?;
+                let text = match self.discover().await {
+                    Ok(0) => "No new devices.".to_string(),
+                    Ok(n) => format!("Found {n} new devices."),
+                    Err(e) => format!("Device finder failed: {}", esc(&format!("{e:#}"))),
+                };
+                self.tg.send_message(chat, &text, None).await
+            }
+            "allow" | "disallow" => {
+                let id = match args.split_whitespace().next() {
+                    Some(a) => match a.parse::<i64>() {
+                        Ok(id) => id,
+                        Err(_) => return self.tg.send_message(chat, "Usage: <code>/allow 123456789</code> (a user or group ID)", None).await,
+                    },
+                    None if !private => chat,
+                    None => return self.tg.send_message(chat, "Usage: <code>/allow 123456789</code> (a user or group ID)", None).await,
+                };
+                let text = if cmd == "allow" {
+                    if self.db.allow(id)? { format!("Allowed <code>{id}</code>.") } else { format!("<code>{id}</code> was already allowed.") }
+                } else if self.db.disallow(id)? {
+                    format!("Removed <code>{id}</code> and its watches.")
+                } else {
+                    format!("<code>{id}</code> wasn't allowed.")
+                };
+                self.tg.send_message(chat, &text, None).await
+            }
+            "users" => {
+                let ids = self.db.allowed()?;
+                let text = if ids.is_empty() {
+                    "Only admins can use the bot. Add someone with <code>/allow ID</code>.".to_string()
+                } else {
+                    format!("Allowed:\n{}", ids.iter().map(|i| format!("<code>{i}</code>")).collect::<Vec<_>>().join("\n"))
+                };
+                self.tg.send_message(chat, &text, None).await
+            }
+            "checkall" => {
+                let models = self.db.all_watched()?;
+                self.tg.send_message(chat, &format!("Checking {} models…", models.len()), None).await?;
+                let changed = self.check(&models).await;
+                self.db.set_meta("last_check", &unix().to_string())?;
+                self.tg.send_message(chat, &format!("Done: {changed} changed."), None).await
+            }
+            "stats" => {
+                let (chats, models) = self.db.counts()?;
+                let last = self.db.get_meta("last_check")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let ago = if last == 0 { "never".to_string() } else { format!("{} min ago", (unix() - last) / 60) };
+                let text = format!("{chats} chats watch {models} models. Last daily check: {ago}.");
+                self.tg.send_message(chat, &text, None).await
+            }
+            _ if private => self.tg.send_message(chat, "Unknown command. /help lists them.", None).await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn on_callback(self: &Arc<Self>, q: &Value) -> Result<()> {
+        let id = q["id"].as_str().unwrap_or("");
+        let user = q["from"]["id"].as_i64().unwrap_or(0);
+        let chat = q["message"]["chat"]["id"].as_i64().context("no chat")?;
+        let message = q["message"]["message_id"].as_i64().context("no message")?;
+        if !self.may_use(chat, user) {
+            return self.tg.answer_callback(id, Some("Not allowed")).await;
+        }
+        let data = q["data"].as_str().unwrap_or("");
+        let mut parts = data.splitn(3, ':');
+        let (kind, model, colour) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next());
+        match kind {
+            // another colour: replace the photo
+            "c" => {
+                self.tg.answer_callback(id, None).await?;
+                self.show(chat, model, colour, Some(message)).await
+            }
+            // the PNG as a file
+            "f" => {
+                self.tg.answer_callback(id, Some("Sending the PNG…")).await?;
+                let colours = self.samsung.colours(model, false).await?;
+                let colour = colour.unwrap_or(NO_COLOUR);
+                if let Some(img) = colours.get(colour).and_then(|p| p.largest()) {
+                    let png = self.samsung.download(img).await?;
+                    self.tg.send_document(chat, png, &file_name(model, colour)).await?;
+                }
+                Ok(())
+            }
+            "w" => {
+                self.tg.answer_callback(id, Some("Watching")).await?;
+                self.watch(chat, model).await
+            }
+            _ => self.tg.answer_callback(id, None).await,
+        }
+    }
+
+    /// The 330x330 image of one colour, with a button per colour
+    async fn show(&self, chat: i64, model: &str, colour: Option<&str>, edit: Option<i64>) -> Result<()> {
+        if !valid_model(model) {
+            return self.tg.send_message(chat, "Send a model number such as <code>SM-T970</code> or a product code such as <code>EI-T5600BBEGEU</code>.", None).await;
+        }
+        let colours = match self.samsung.colours(model, false).await {
+            Ok(c) => c,
+            Err(e) => return self.tg.send_message(chat, &format!("Samsung didn't answer: {}", esc(&e.to_string())), None).await,
+        };
+        if colours.is_empty() {
+            let hint = if model.starts_with("SM-") {
+                ""
+            } else {
+                "\nFor products other than SM- models, send the full product code from the label or box, e.g. <code>EI-T5600BBEGEU</code>."
+            };
+            return self.tg.send_message(chat, &format!("Samsung has no product data for <code>{}</code>.{hint}", esc(model)), None).await;
+        }
+        let wanted = colour.map(str::to_string).or_else(|| colour_in_code(model));
+        let (colour, missing) = pick(&colours, wanted.as_deref());
+        let product = &colours[&colour];
+        let Some(img) = product.largest() else {
+            return self.tg.send_message(chat, &format!("Samsung has no images for <code>{}</code>.", esc(model)), None).await;
+        };
+        let png = self.samsung.download(img).await?;
+
+        let sizes: Vec<u64> = colours.values().filter_map(|p| p.largest().map(|i| i.size)).collect();
+        let generic = looks_generic(&sizes);
+        let mut caption = format!("<b>{}</b>\n<code>{}</code>", esc(&product.marketing_name), esc(&product.model_code));
+        if colour != NO_COLOUR {
+            caption += &format!(" · colour {colour}");
+        }
+        if let Some(m) = missing {
+            caption += &format!("\nSamsung has no image of colour {} for this model.", esc(&m));
+        }
+        if generic {
+            caption += "\n⚠️ Samsung only has a placeholder image so far. /watch to hear when real ones appear.";
+        }
+
+        let markup = keyboard(model, &colours, &colour, generic);
+        let name = file_name(model, &colour);
+        match edit {
+            Some(message) => self.tg.edit_photo(chat, message, png, &name, &caption, Some(markup)).await,
+            None => self.tg.send_photo(chat, png, &name, &caption, Some(markup)).await,
+        }
+    }
+
+    async fn watch(&self, chat: i64, model: &str) -> Result<()> {
+        if !valid_model(model) {
+            return self.tg.send_message(chat, "Usage: /watch <code>SM-S958B</code>", None).await;
+        }
+        let colours = match self.samsung.colours(model, true).await {
+            Ok(c) => c,
+            Err(e) => return self.tg.send_message(chat, &format!("Samsung didn't answer: {}", esc(&e.to_string())), None).await,
+        };
+        // a model Samsung doesn't know yet can be watched too: it shows up as a change
+        let mut state = self.db.state(model)?;
+        if state.is_empty() && !colours.is_empty() {
+            state = self.fingerprint(&colours).await?;
+            self.db.set_state(model, &state)?;
+        }
+        let new = self.db.watch(chat, model)?;
+        let name = colours.values().next().map(|p| p.marketing_name.as_str()).unwrap_or(model);
+        let now = describe(&state);
+        let hours = self.cfg.check_every.as_secs() / 3600;
+        let text = format!(
+            "{} <b>{}</b> (<code>{}</code>).\nNow: {now}\nI check every {hours} h and message this chat when it changes.",
+            if new { "Watching" } else { "Already watching" },
+            esc(name),
+            esc(model)
+        );
+        self.tg.send_message(chat, &text, None).await
+    }
+
+    async fn list(&self, chat: i64) -> Result<()> {
+        let models = self.db.watched_by(chat)?;
+        if models.is_empty() {
+            return self.tg.send_message(chat, "This chat watches nothing yet. Try /watch <code>SM-S958B</code>.", None).await;
+        }
+        let mut text = String::from("Watching:");
+        for m in &models {
+            text += &format!("\n• <code>{}</code>: {}", esc(m), describe(&self.db.state(m)?));
+        }
+        self.tg.send_message(chat, &text, None).await
+    }
+
+    /// colour -> (SHA-256 of its 330x330 image, size)
+    async fn fingerprint(&self, colours: &Colours) -> Result<State> {
+        let mut state = State::new();
+        for (colour, p) in colours {
+            if let Some(img) = p.largest() {
+                let png = self.samsung.download(img).await?;
+                state.insert(colour.clone(), (hex::encode(Sha256::digest(&png)), png.len() as u64));
+            }
+        }
+        Ok(state)
+    }
+
+    /// Looks at each model again and messages its watchers about changes.
+    /// Returns how many models changed.
+    pub async fn check(&self, models: &[String]) -> usize {
+        let mut changed = 0;
+        for model in models {
+            match self.check_one(model).await {
+                Ok(true) => changed += 1,
+                Ok(false) => {}
+                Err(e) => log::warn!("check {model}: {e:#}"),
+            }
+        }
+        changed
+    }
+
+    async fn check_one(&self, model: &str) -> Result<bool> {
+        let colours = self.samsung.colours(model, true).await?;
+        if colours.is_empty() {
+            return Ok(false); // nothing (yet, or for now): keep what was seen
+        }
+        let new = self.fingerprint(&colours).await?;
+        let old = self.db.state(model)?;
+        if new == old {
+            return Ok(false);
+        }
+        self.db.set_state(model, &new)?;
+
+        let added: Vec<&String> = new.keys().filter(|c| !old.contains_key(*c)).collect();
+        let gone: Vec<&String> = old.keys().filter(|c| !new.contains_key(*c)).collect();
+        let updated: Vec<&String> = new.keys().filter(|c| old.get(*c).is_some_and(|o| o.0 != new[*c].0)).collect();
+        let name = colours.values().next().map(|p| p.marketing_name.clone()).unwrap_or_else(|| model.to_string());
+        let was_generic = old.is_empty() || looks_generic(&old.values().map(|v| v.1).collect::<Vec<_>>());
+        let is_generic = looks_generic(&new.values().map(|v| v.1).collect::<Vec<_>>());
+
+        let mut text = format!("🆕 <b>{}</b> (<code>{}</code>) changed", esc(&name), esc(model));
+        if was_generic && !is_generic {
+            text += ": real images are out!";
+        }
+        if old.is_empty() {
+            text += &format!("\n• Samsung knows it now: {}", colours_line(&new.keys().collect::<Vec<_>>()));
+        } else {
+            if !updated.is_empty() {
+                text += &format!("\n• new images: {}", colours_line(&updated));
+            }
+            if !added.is_empty() {
+                text += &format!("\n• new colours: {}", colours_line(&added));
+            }
+            if !gone.is_empty() {
+                text += &format!("\n• colours gone: {}", colours_line(&gone));
+            }
+        }
+        let first = updated.first().or(added.first()).map(|c| c.to_string());
+
+        for chat in self.db.watchers(model)? {
+            if Some(chat) == self.cfg.channel {
+                if let Err(e) = self.post_album(chat, &colours, &text).await {
+                    log::warn!("post to channel: {e:#}");
+                }
+                continue;
+            }
+            if let Err(e) = self.tg.send_message(chat, &text, None).await {
+                log::warn!("notify {chat}: {e:#}");
+                continue;
+            }
+            if let Err(e) = self.show(chat, model, first.as_deref(), None).await {
+                log::warn!("notify {chat}: {e:#}");
+            }
+        }
+        log::info!("{model} changed");
+        Ok(true)
+    }
+
+    /// Where finds go: the channel, else each admin's private chat
+    fn targets(&self) -> Vec<i64> {
+        match self.cfg.channel {
+            Some(c) => vec![c],
+            None => self.cfg.admins.clone(),
+        }
+    }
+
+    /// Every colour's image as one album, with the colours in the caption
+    async fn post_album(&self, chat: i64, colours: &Colours, headline: &str) -> Result<()> {
+        let mut photos = Vec::new();
+        let mut lines = Vec::new();
+        for (colour, p) in colours {
+            if let Some(img) = p.largest() {
+                photos.push((self.samsung.download(img).await?, file_name(&p.model_code, colour)));
+                lines.push(if colour == NO_COLOUR {
+                    format!("<code>{}</code>", esc(&p.model_code))
+                } else {
+                    format!("{colour} · <code>{}</code>", esc(&p.model_code))
+                });
+            }
+        }
+        if photos.is_empty() {
+            return self.tg.send_message(chat, headline, None).await;
+        }
+        let sizes: Vec<u64> = colours.values().filter_map(|p| p.largest().map(|i| i.size)).collect();
+        let mut caption = format!("{headline}\n\n{}", lines.join("\n"));
+        if looks_generic(&sizes) {
+            caption += "\n\n⚠️ Placeholder images so far; watching for the real ones.";
+        }
+        self.tg.send_album(chat, photos, &caption).await
+    }
+
+    /// Model numbers a pattern stands for: # = generation 0-9, ? = variant 0-9
+    fn expand(pattern: &str) -> Vec<String> {
+        let mut out = vec![String::new()];
+        for ch in pattern.chars() {
+            out = match ch {
+                '#' | '?' => out.iter().flat_map(|s| (0..10).map(move |d| format!("{s}{d}"))).collect(),
+                c => out.into_iter().map(|mut s| { s.push(c); s }).collect(),
+            };
+        }
+        out
+    }
+
+    /// The device finder: asks Samsung about every model number the patterns
+    /// stand for (one request per 100) and posts the ones it newly knows. The
+    /// first run only records what exists, watching models that still show a
+    /// placeholder. Returns how many new devices were found.
+    pub async fn discover(&self) -> Result<usize> {
+        if self.cfg.discover.is_empty() {
+            return Ok(0);
+        }
+        let names: Vec<String> = self.cfg.discover.iter().flat_map(|p| Self::expand(p)).collect();
+        let known = self.samsung.known(&names).await?;
+        let seeded = self.db.get_meta("discover_seeded")?.is_some();
+        let mut found = 0;
+        for (model, name) in known {
+            if self.db.is_known(&model)? {
+                continue;
+            }
+            let colours = self.samsung.colours(&model, true).await?;
+            let sizes: Vec<u64> = colours.values().filter_map(|p| p.largest().map(|i| i.size)).collect();
+            let generic = looks_generic(&sizes);
+            if seeded || generic {
+                // watch it, so the real images get posted when they appear
+                if !colours.is_empty() && self.db.state(&model)?.is_empty() {
+                    let state = self.fingerprint(&colours).await?;
+                    self.db.set_state(&model, &state)?;
+                }
+                for chat in self.targets() {
+                    self.db.watch(chat, &model)?;
+                }
+            }
+            if seeded {
+                let headline = format!("📱 New device: <b>{}</b> (<code>{}</code>)", esc(&name), esc(&model));
+                for chat in self.targets() {
+                    if let Err(e) = self.post_album(chat, &colours, &headline).await {
+                        log::warn!("announce {model} to {chat}: {e:#}");
+                    }
+                }
+                found += 1;
+            }
+            self.db.add_known(&model, &name)?;
+            log::info!("device finder: {model} ({name}){}", if seeded { " is new" } else { "" });
+        }
+        self.db.set_meta("discover_seeded", "1")?;
+        Ok(found)
+    }
+
+    /// Runs the check every `check_every`, also across restarts
+    pub async fn watcher(self: Arc<Self>) {
+        loop {
+            let last = self.db.get_meta("last_check").ok().flatten().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let due = last + self.cfg.check_every.as_secs();
+            let now = unix();
+            if now < due {
+                tokio::time::sleep(Duration::from_secs((due - now).min(3600))).await;
+                continue;
+            }
+            match self.discover().await {
+                Ok(n) => log::info!("device finder: {n} new"),
+                Err(e) => log::warn!("device finder: {e:#}"),
+            }
+            let models = self.db.all_watched().unwrap_or_default();
+            log::info!("daily check: {} models", models.len());
+            let changed = self.check(&models).await;
+            log::info!("daily check done: {changed} changed");
+            if let Err(e) = self.db.set_meta("last_check", &unix().to_string()) {
+                log::warn!("saving last check: {e:#}");
+            }
+        }
+    }
+}
+
+fn file_name(model: &str, colour: &str) -> String {
+    format!("{}_{colour}.png", model.replace('/', "_"))
+}
+
+/// "5 colours (LI, ZB, …), placeholder images only" and similar
+fn describe(state: &State) -> String {
+    if state.is_empty() {
+        return "Samsung has no product data yet".to_string();
+    }
+    let codes: Vec<&String> = state.keys().filter(|c| c.as_str() != NO_COLOUR).collect();
+    let kind = if looks_generic(&state.values().map(|v| v.1).collect::<Vec<_>>()) {
+        "placeholder image only"
+    } else {
+        "real images"
+    };
+    if codes.is_empty() {
+        kind.to_string()
+    } else {
+        format!("{} colour{} ({}), {kind}", codes.len(), if codes.len() == 1 { "" } else { "s" }, colours_line(&codes))
+    }
+}
+
+fn keyboard(model: &str, colours: &Colours, current: &str, generic: bool) -> Value {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    if !(colours.len() == 1 && colours.contains_key(NO_COLOUR)) {
+        let buttons: Vec<Value> = colours
+            .keys()
+            .map(|c| {
+                let label = if c == current { format!("✅ {c}") } else { c.clone() };
+                json!({"text": label, "callback_data": format!("c:{model}:{c}")})
+            })
+            .collect();
+        rows.extend(buttons.chunks(5).map(|r| r.to_vec()));
+    }
+    let mut last = vec![json!({"text": "📄 PNG file", "callback_data": format!("f:{model}:{current}")})];
+    if generic {
+        last.push(json!({"text": "🔔 Watch", "callback_data": format!("w:{model}")}));
+    }
+    rows.push(last);
+    json!({ "inline_keyboard": rows })
+}

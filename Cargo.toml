@@ -1,0 +1,26 @@
+[package]
+name = "samsung-device-image-bot"
+version = "0.1.0"
+edition = "2021"
+description = "Telegram bot for official Samsung product images, with a daily watcher for new ones"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+dotenvy = "0.15"
+env_logger = "0.11"
+futures = "0.3"
+hex = "0.4"
+log = "0.4"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+
+[profile.release]
+lto = "thin"
+strip = true

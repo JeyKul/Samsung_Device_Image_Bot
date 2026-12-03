@@ -1,0 +1,150 @@
+//! The bot's database: one SQLite file next to the bot (DATABASE_PATH)
+
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+pub struct Db(Mutex<Connection>);
+
+/// What the watcher last saw of a model: colour -> (SHA-256 of the 330x330 image, its size)
+pub type State = BTreeMap<String, (String, u64)>;
+
+impl Db {
+    pub fn open(path: &str) -> Result<Self> {
+        let c = Connection::open(path)?;
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE IF NOT EXISTS watches (
+                 chat_id INTEGER NOT NULL, model TEXT NOT NULL, added INTEGER NOT NULL DEFAULT (unixepoch()),
+                 PRIMARY KEY (chat_id, model));
+             CREATE TABLE IF NOT EXISTS state (
+                 model TEXT NOT NULL, colour TEXT NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL,
+                 PRIMARY KEY (model, colour));
+             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS allowed (chat_id INTEGER PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));
+             CREATE TABLE IF NOT EXISTS known (
+                 model TEXT PRIMARY KEY, name TEXT NOT NULL, found INTEGER NOT NULL DEFAULT (unixepoch()));",
+        )?;
+        Ok(Db(Mutex::new(c)))
+    }
+
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// true if newly added
+    pub fn watch(&self, chat: i64, model: &str) -> Result<bool> {
+        Ok(self.conn().execute("INSERT OR IGNORE INTO watches (chat_id, model) VALUES (?1, ?2)", params![chat, model])? > 0)
+    }
+
+    /// true if it was watched
+    pub fn unwatch(&self, chat: i64, model: &str) -> Result<bool> {
+        let c = self.conn();
+        let n = c.execute("DELETE FROM watches WHERE chat_id = ?1 AND model = ?2", params![chat, model])?;
+        // nobody watches it any more: forget what was seen
+        c.execute("DELETE FROM state WHERE model NOT IN (SELECT model FROM watches)", [])?;
+        Ok(n > 0)
+    }
+
+    pub fn watched_by(&self, chat: i64) -> Result<Vec<String>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT model FROM watches WHERE chat_id = ?1 ORDER BY model")?;
+        let rows = st.query_map(params![chat], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn all_watched(&self) -> Result<Vec<String>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT DISTINCT model FROM watches ORDER BY model")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn watchers(&self, model: &str) -> Result<Vec<i64>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT chat_id FROM watches WHERE model = ?1")?;
+        let rows = st.query_map(params![model], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn state(&self, model: &str) -> Result<State> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT colour, hash, size FROM state WHERE model = ?1")?;
+        let rows = st
+            .query_map(params![model], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64))))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_state(&self, model: &str, state: &State) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM state WHERE model = ?1", params![model])?;
+        for (colour, (hash, size)) in state {
+            tx.execute(
+                "INSERT INTO state (model, colour, hash, size) VALUES (?1, ?2, ?3, ?4)",
+                params![model, colour, hash, *size as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Users and groups an admin let in with /allow
+    pub fn is_allowed(&self, chat: i64) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT 1 FROM allowed WHERE chat_id = ?1", params![chat], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// true if newly allowed
+    pub fn allow(&self, chat: i64) -> Result<bool> {
+        Ok(self.conn().execute("INSERT OR IGNORE INTO allowed (chat_id) VALUES (?1)", params![chat])? > 0)
+    }
+
+    /// true if it was allowed; its watches go too
+    pub fn disallow(&self, chat: i64) -> Result<bool> {
+        let c = self.conn();
+        let n = c.execute("DELETE FROM allowed WHERE chat_id = ?1", params![chat])?;
+        c.execute("DELETE FROM watches WHERE chat_id = ?1", params![chat])?;
+        c.execute("DELETE FROM state WHERE model NOT IN (SELECT model FROM watches)", [])?;
+        Ok(n > 0)
+    }
+
+    pub fn allowed(&self) -> Result<Vec<i64>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT chat_id FROM allowed ORDER BY added")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// (watching chats, watched models)
+    pub fn counts(&self) -> Result<(i64, i64)> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(DISTINCT chat_id), COUNT(DISTINCT model) FROM watches",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// Models the device finder has seen
+    pub fn is_known(&self, model: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT 1 FROM known WHERE model = ?1", params![model], |_| Ok(())).optional()?.is_some())
+    }
+
+    pub fn add_known(&self, model: &str, name: &str) -> Result<()> {
+        self.conn().execute("INSERT OR IGNORE INTO known (model, name) VALUES (?1, ?2)", params![model, name])?;
+        Ok(())
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+}
