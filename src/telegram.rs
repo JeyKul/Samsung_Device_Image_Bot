@@ -43,7 +43,7 @@ impl Telegram {
 
     pub async fn get_updates(&self, offset: i64) -> Result<Vec<Value>> {
         let r = self
-            .call("getUpdates", json!({"offset": offset, "timeout": 50, "allowed_updates": ["message", "callback_query"]}))
+            .call("getUpdates", json!({"offset": offset, "timeout": 50, "allowed_updates": ["message", "channel_post", "callback_query"]}))
             .await?;
         Ok(r.as_array().cloned().unwrap_or_default())
     }

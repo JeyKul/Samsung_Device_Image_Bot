@@ -9,9 +9,9 @@ from Samsung's servers. It also watches models and finds new devices:
 - **/watch** a model that only has Samsung's placeholder image so far (for
   example an unreleased phone): the bot checks it once a day and messages the
   chat when its images change.
-- **Device finder:** once a day it asks Samsung about every model number of a
-  series (`SM-S9#?B`: every Galaxy S generation and variant) and posts the new
-  ones, with every colour, to a channel.
+- **Device finder:** once a day it asks Samsung about every model number of
+  each series (`SM-S???B`: `SM-S000B` to `SM-S999B`; by default Galaxy S, A, M,
+  Z Fold/Flip and Tab) and posts the new ones, with every colour, to a channel.
 
 The Samsung API is described in
 [Samsung_Device_Image](https://github.com/JeyKul/Samsung_Device_Image), which
@@ -27,6 +27,14 @@ file next to the bot.
 | `/unwatch SM-S958B` | stop that |
 | `/list` | what this chat watches |
 | `/check` | check this chat's watched models now |
+| `/subscribe` | get every new device the finder finds, as an album with all colours, and again when real images replace a placeholder |
+| `/unsubscribe` | stop that |
+
+All of it works in private chats, groups and channels. In a group, add the bot
+and use the commands with `/` (Telegram doesn't pass other group messages to
+bots). In a channel, make the bot an admin that may post, then post
+`/subscribe`. If the bot isn't allowed there yet, it answers with the chat's ID
+for an admin to `/allow`.
 
 Galaxy phones, tablets and wearables: the model number (`SM-T970`). A full
 product code (`SM-S918BZKWXSP`) opens in the device's own colour. Galaxy
@@ -61,8 +69,8 @@ Settings (`.env`):
 | `TELEGRAM_BOT_TOKEN` | from @BotFather |
 | `ADMIN_USER_IDS` | comma-separated user IDs |
 | `PUBLIC` | `true`: anyone may use the bot; `false` (default): admins and allowed chats |
-| `CHANNEL_ID` | `@name` or `-100…` ID for finds and changes; empty: the admins get them |
-| `DISCOVER` | device finder patterns, `#` = generation, `?` = variant digit; `OFF` to disable |
+| `CHANNEL_ID` | your own channel (`@name` or `-100…` ID), always subscribed; with no channel and no subscribers the admins get the finds |
+| `DISCOVER` | device finder patterns, each `?` any digit; default `SM-S???B,SM-A???B,SM-M???B,SM-F???B,SM-X???,SM-X???B,SM-T???`; `OFF` to disable |
 | `CHECK_INTERVAL_HOURS` | default `24` |
 | `DATABASE_PATH` | default `bot.db` |
 | `RUST_LOG` | default `info` |
@@ -98,8 +106,9 @@ every colour (15,714 bytes for the Galaxy S27 Ultra), which is how the bot
 tells placeholders from real images.
 
 The device finder sends Samsung the model numbers its patterns stand for (100
-per request) and remembers which exist. Its first run only records what is
-already there, watching the models that still show a placeholder; after that,
-every new model is posted and watched.
+per request; 70 requests a day with the default patterns) and remembers which
+exist. A pattern's first run only records what is already there, watching the
+models that still show a placeholder; after that, every new model is posted
+and watched.
 
 The images belong to Samsung.

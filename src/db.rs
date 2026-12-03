@@ -23,6 +23,7 @@ impl Db {
                  PRIMARY KEY (model, colour));
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS allowed (chat_id INTEGER PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));
+             CREATE TABLE IF NOT EXISTS subscribers (chat_id INTEGER PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));
              CREATE TABLE IF NOT EXISTS known (
                  model TEXT PRIMARY KEY, name TEXT NOT NULL, found INTEGER NOT NULL DEFAULT (unixepoch()));",
         )?;
@@ -106,6 +107,7 @@ impl Db {
         let c = self.conn();
         let n = c.execute("DELETE FROM allowed WHERE chat_id = ?1", params![chat])?;
         c.execute("DELETE FROM watches WHERE chat_id = ?1", params![chat])?;
+        c.execute("DELETE FROM subscribers WHERE chat_id = ?1", params![chat])?;
         c.execute("DELETE FROM state WHERE model NOT IN (SELECT model FROM watches)", [])?;
         Ok(n > 0)
     }
@@ -124,6 +126,26 @@ impl Db {
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
+    }
+
+    /// Chats that get every new device (/subscribe)
+    pub fn subscribe(&self, chat: i64) -> Result<bool> {
+        Ok(self.conn().execute("INSERT OR IGNORE INTO subscribers (chat_id) VALUES (?1)", params![chat])? > 0)
+    }
+
+    pub fn unsubscribe(&self, chat: i64) -> Result<bool> {
+        Ok(self.conn().execute("DELETE FROM subscribers WHERE chat_id = ?1", params![chat])? > 0)
+    }
+
+    pub fn subscribers(&self) -> Result<Vec<i64>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT chat_id FROM subscribers ORDER BY added")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn is_subscriber(&self, chat: i64) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT 1 FROM subscribers WHERE chat_id = ?1", params![chat], |_| Ok(())).optional()?.is_some())
     }
 
     /// Models the device finder has seen

@@ -15,7 +15,7 @@ pub struct Config {
     pub check_every: Duration,
     /// Where new devices and image changes are posted (a channel); else the admins
     pub channel: Option<i64>,
-    /// Model number patterns for the device finder: # = generation, ? = variant digit
+    /// Model number patterns for the device finder: ? (or #) = any digit
     pub discover: Vec<String>,
 }
 
@@ -33,7 +33,9 @@ Send a model number, or:\n\
 /watch <code>SM-S958B</code> – message this chat when its images change\n\
 /unwatch <code>SM-S958B</code> – stop that\n\
 /list – what this chat watches\n\
-/check – check this chat's watched models now\n\n\
+/check – check this chat's watched models now\n\
+/subscribe – get every new Samsung device here, with all colours (works in groups and channels)\n\
+/unsubscribe – stop that\n\n\
 Galaxy phones, tablets and wearables: the model number (<code>SM-T970</code>). A full product code \
 (<code>SM-S918BZKWXSP</code>) opens in the device's own colour.\n\
 Galaxy Books, SmartTags, TVs and appliances: the full product code from the label or box \
@@ -65,7 +67,8 @@ impl Bot {
     }
 
     pub async fn handle(self: &Arc<Self>, u: Value) -> Result<()> {
-        if let Some(m) = u.get("message") {
+        // in a channel the bot is an admin of, posts are messages without a sender
+        if let Some(m) = u.get("message").or_else(|| u.get("channel_post")) {
             self.on_message(m).await
         } else if let Some(q) = u.get("callback_query") {
             self.on_callback(q).await
@@ -93,8 +96,12 @@ impl Bot {
         };
 
         if !self.may_use(chat, user) {
-            if private || cmd == "start" {
-                let who = if private { "you" } else { "this group" };
+            if private || cmd == "start" || cmd == "subscribe" {
+                let who = match m["chat"]["type"].as_str() {
+                    Some("private") => "you",
+                    Some("channel") => "this channel",
+                    _ => "this group",
+                };
                 self.tg
                     .send_message(chat, &format!("This bot is private. Ask its owner to add {who}: <code>/allow {chat}</code>"), None)
                     .await?;
@@ -125,6 +132,18 @@ impl Bot {
                 self.tg.send_message(chat, &text, None).await
             }
             "list" | "l" => self.list(chat).await,
+            "subscribe" => {
+                let text = if self.db.subscribe(chat)? {
+                    "Subscribed: every new Samsung device the bot finds gets posted here with all its colours,                      and again when real images replace a placeholder. /unsubscribe stops it."
+                } else {
+                    "Already subscribed."
+                };
+                self.tg.send_message(chat, text, None).await
+            }
+            "unsubscribe" => {
+                let text = if self.db.unsubscribe(chat)? { "Unsubscribed." } else { "This chat isn't subscribed." };
+                self.tg.send_message(chat, text, None).await
+            }
             "check" => {
                 let models = self.db.watched_by(chat)?;
                 if models.is_empty() {
@@ -379,7 +398,7 @@ impl Bot {
         let first = updated.first().or(added.first()).map(|c| c.to_string());
 
         for chat in self.db.watchers(model)? {
-            if Some(chat) == self.cfg.channel {
+            if Some(chat) == self.cfg.channel || self.db.is_subscriber(chat).unwrap_or(false) {
                 if let Err(e) = self.post_album(chat, &colours, &text).await {
                     log::warn!("post to channel: {e:#}");
                 }
@@ -397,12 +416,18 @@ impl Bot {
         Ok(true)
     }
 
-    /// Where finds go: the channel, else each admin's private chat
+    /// Where finds go: the channel and subscribed chats; with neither, each admin's private chat
     fn targets(&self) -> Vec<i64> {
-        match self.cfg.channel {
-            Some(c) => vec![c],
-            None => self.cfg.admins.clone(),
+        let mut t: Vec<i64> = self.cfg.channel.into_iter().collect();
+        for s in self.db.subscribers().unwrap_or_default() {
+            if !t.contains(&s) {
+                t.push(s);
+            }
         }
+        if t.is_empty() {
+            t = self.cfg.admins.clone();
+        }
+        t
     }
 
     /// Every colour's image as one album, with the colours in the caption
@@ -430,7 +455,7 @@ impl Bot {
         self.tg.send_album(chat, photos, &caption).await
     }
 
-    /// Model numbers a pattern stands for: # = generation 0-9, ? = variant 0-9
+    /// Model numbers a pattern stands for: each ? (or #) is any digit 0-9
     fn expand(pattern: &str) -> Vec<String> {
         let mut out = vec![String::new()];
         for ch in pattern.chars() {
@@ -443,16 +468,21 @@ impl Bot {
     }
 
     /// The device finder: asks Samsung about every model number the patterns
-    /// stand for (one request per 100) and posts the ones it newly knows. The
-    /// first run only records what exists, watching models that still show a
-    /// placeholder. Returns how many new devices were found.
+    /// stand for (one request per 100) and posts the ones it newly knows. A
+    /// pattern's first run only records what exists, watching models that
+    /// still show a placeholder. Returns how many new devices were found.
     pub async fn discover(&self) -> Result<usize> {
-        if self.cfg.discover.is_empty() {
-            return Ok(0);
+        let mut found = 0;
+        for pattern in &self.cfg.discover {
+            found += self.discover_pattern(pattern).await?;
         }
-        let names: Vec<String> = self.cfg.discover.iter().flat_map(|p| Self::expand(p)).collect();
-        let known = self.samsung.known(&names).await?;
-        let seeded = self.db.get_meta("discover_seeded")?.is_some();
+        Ok(found)
+    }
+
+    async fn discover_pattern(&self, pattern: &str) -> Result<usize> {
+        let key = format!("discover_seeded:{pattern}");
+        let known = self.samsung.known(&Self::expand(pattern)).await?;
+        let seeded = self.db.get_meta(&key)?.is_some();
         let mut found = 0;
         for (model, name) in known {
             if self.db.is_known(&model)? {
@@ -483,7 +513,8 @@ impl Bot {
             self.db.add_known(&model, &name)?;
             log::info!("device finder: {model} ({name}){}", if seeded { " is new" } else { "" });
         }
-        self.db.set_meta("discover_seeded", "1")?;
+        self.db.set_meta(&key, "1")?;
+        log::info!("device finder: {pattern} done, {found} new");
         Ok(found)
     }
 

@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
     }
 
     let discover = env("DISCOVER")
-        .unwrap_or_else(|| "SM-S9#?B,SM-F9#?B,SM-F7#?B".to_string())
+        .unwrap_or_else(|| "SM-S???B,SM-A???B,SM-M???B,SM-F???B,SM-X???,SM-X???B,SM-T???".to_string())
         .split(',')
         .map(|p| p.trim().to_uppercase())
         .filter(|p| !p.is_empty() && p != "OFF")
@@ -64,6 +64,8 @@ async fn main() -> Result<()> {
         {"command": "watch", "description": "Message this chat when a model's images change"},
         {"command": "unwatch", "description": "Stop watching a model"},
         {"command": "list", "description": "What this chat watches"},
+        {"command": "subscribe", "description": "Get every new Samsung device in this chat"},
+        {"command": "unsubscribe", "description": "Stop new-device posts"},
         {"command": "check", "description": "Check this chat's watched models now"},
         {"command": "help", "description": "How to use the bot"},
     ]});
