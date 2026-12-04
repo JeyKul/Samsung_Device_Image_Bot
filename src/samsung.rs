@@ -324,40 +324,56 @@ impl Samsung {
         Ok(found)
     }
 
+    /// Rebuild the colour list without the blocked scan: the default product
+    /// carries a full code (SM-S928B -> SM-S928BZK4EUB), whose two colour letters
+    /// we swap for every code and look up by product code, which Samsung allows.
+    async fn reconstruct(&self, model: &str) -> Result<Colours> {
+        let j = self.post("/pki/v2/products/fetch", json!({"modelNames": [model]})).await?;
+        let p = &j["products"][model];
+        let (Some(code), colour) = (p["modelCode"].as_str(), colour_of(p)) else {
+            return Ok(Colours::new());
+        };
+        // a product without colour variants: just itself
+        if colour.len() != 2 || colour == NO_COLOUR {
+            return Ok(parse_product(p).map(|pr| Colours::from([(colour, pr)])).unwrap_or_default());
+        }
+        // where the colour sits in the code, from the model-name prefix onward
+        let start = model.len().saturating_sub(2);
+        let Some(at) = code.get(start..).and_then(|s| s.find(&colour)).map(|rel| start + rel) else {
+            return Ok(Colours::new());
+        };
+        let codes: Vec<String> = (b'A'..=b'Z')
+            .flat_map(|a| (b'A'..=b'Z').map(move |b| (a, b)))
+            .map(|(a, b)| format!("{}{}{}{}", &code[..at], a as char, b as char, &code[at + 2..]))
+            .collect();
+        self.by_codes(&codes).await
+    }
+
     /// `saved`: product codes of colours seen before. Since Samsung refuses the
     /// colour scan, they are the only way to the images of the other colours.
     async fn lookup(&self, model: &str, saved: &[String]) -> Result<Colours> {
         // the colour scan refuses names outside SM- (400 "Invalid request body")
         if model.starts_with("SM-") {
-            // since 4 December 2026 Samsung refuses the colour scan to device tokens
-            // (403 "allowedScope: scpm.device"): then only the default colour
+            // Since 4 December 2026 Samsung refuses the colour scan to device tokens
+            // (403 "allowedScope: scpm.device"). Then rebuild the list from the full
+            // product code instead. The scan is still tried first, so colours return
+            // the moment Samsung allows it again.
             let c = match self.scan(model).await {
                 Ok(c) => c,
                 Err(e) if format!("{e:#}").contains("403") => {
-                    log::debug!("colour scan {model}: {e:#}");
-                    Colours::new()
+                    log::debug!("colour scan {model} refused, reconstructing: {e:#}");
+                    self.reconstruct(model).await.unwrap_or_default()
                 }
                 Err(e) => return Err(e),
             };
             if !c.is_empty() {
-                return Ok(c);
+                return self.with_saved(model, c, saved).await;
             }
             let mut c = self.default_colour(model).await?;
             if c.is_empty() {
                 c = self.by_code(model).await?;
             }
-            let more: Vec<String> = saved.iter().filter(|code| !c.values().any(|p| &p.model_code == *code)).cloned().collect();
-            if !more.is_empty() {
-                match self.by_codes(&more).await {
-                    Ok(extra) => {
-                        for (colour, p) in extra {
-                            c.entry(colour).or_insert(p);
-                        }
-                    }
-                    Err(e) => log::warn!("saved colours of {model}: {e:#}"),
-                }
-            }
-            Ok(c)
+            self.with_saved(model, c, saved).await
         } else {
             let c = self.by_code(model).await?;
             if !c.is_empty() {
@@ -365,6 +381,22 @@ impl Samsung {
             }
             self.default_colour(model).await
         }
+    }
+
+    /// Add the images of saved colours not already present, by their product code
+    async fn with_saved(&self, model: &str, mut c: Colours, saved: &[String]) -> Result<Colours> {
+        let more: Vec<String> = saved.iter().filter(|code| !c.values().any(|p| &p.model_code == *code)).cloned().collect();
+        if !more.is_empty() {
+            match self.by_codes(&more).await {
+                Ok(extra) => {
+                    for (colour, p) in extra {
+                        c.entry(colour).or_insert(p);
+                    }
+                }
+                Err(e) => log::warn!("saved colours of {model}: {e:#}"),
+            }
+        }
+        Ok(c)
     }
 
     /// Colours of a model; `fresh` skips the cache (the watcher); `saved` as for lookup

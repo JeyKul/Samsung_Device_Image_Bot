@@ -133,6 +133,14 @@ exist. A pattern's first run only records what is already there, watching the
 models that still show a placeholder; after that, every new model is posted
 and watched.
 
+Since **4 December 2026** Samsung answers the colour-list call with `403
+allowedScope: scpm.device` for this token, so the bot rebuilds the list from
+the model's default full product code instead (swapping its colour letters and
+looking up by product code, which Samsung still allows). Every colour it finds
+is saved with its product code, so saved colours keep working even if Samsung
+tightens this further. The colour-list call is still tried first, so full
+colours return automatically if Samsung lifts the restriction.
+
 The images belong to Samsung.
 
 ## License
