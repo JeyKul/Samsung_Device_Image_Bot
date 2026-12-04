@@ -310,7 +310,23 @@ impl Samsung {
         Ok(out)
     }
 
-    async fn lookup(&self, model: &str) -> Result<Colours> {
+    /// The products with these full product codes (100 per request), by colour
+    async fn by_codes(&self, codes: &[String]) -> Result<Colours> {
+        let mut found = Colours::new();
+        for chunk in codes.chunks(100) {
+            let j = self.post("/pki/v1/products/fetch", json!({"modelCodes": chunk})).await?;
+            for p in j["products"].as_array().into_iter().flatten() {
+                if let Some(pr) = parse_product(p) {
+                    found.entry(colour_of(p)).or_insert(pr);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// `saved`: product codes of colours seen before. Since Samsung refuses the
+    /// colour scan, they are the only way to the images of the other colours.
+    async fn lookup(&self, model: &str, saved: &[String]) -> Result<Colours> {
         // the colour scan refuses names outside SM- (400 "Invalid request body")
         if model.starts_with("SM-") {
             // since 4 December 2026 Samsung refuses the colour scan to device tokens
@@ -326,11 +342,22 @@ impl Samsung {
             if !c.is_empty() {
                 return Ok(c);
             }
-            let c = self.default_colour(model).await?;
-            if !c.is_empty() {
-                return Ok(c);
+            let mut c = self.default_colour(model).await?;
+            if c.is_empty() {
+                c = self.by_code(model).await?;
             }
-            self.by_code(model).await
+            let more: Vec<String> = saved.iter().filter(|code| !c.values().any(|p| &p.model_code == *code)).cloned().collect();
+            if !more.is_empty() {
+                match self.by_codes(&more).await {
+                    Ok(extra) => {
+                        for (colour, p) in extra {
+                            c.entry(colour).or_insert(p);
+                        }
+                    }
+                    Err(e) => log::warn!("saved colours of {model}: {e:#}"),
+                }
+            }
+            Ok(c)
         } else {
             let c = self.by_code(model).await?;
             if !c.is_empty() {
@@ -340,8 +367,8 @@ impl Samsung {
         }
     }
 
-    /// Colours of a model; `fresh` skips the cache (the watcher)
-    pub async fn colours(&self, model: &str, fresh: bool) -> Result<Colours> {
+    /// Colours of a model; `fresh` skips the cache (the watcher); `saved` as for lookup
+    pub async fn colours(&self, model: &str, fresh: bool, saved: &[String]) -> Result<Colours> {
         if !fresh {
             if let Some((at, c)) = self.cache.lock().await.get(model) {
                 if at.elapsed() < LOOKUP_TTL {
@@ -349,7 +376,7 @@ impl Samsung {
                 }
             }
         }
-        let c = self.lookup(model).await?;
+        let c = self.lookup(model, saved).await?;
         let mut cache = self.cache.lock().await;
         if cache.len() > 500 {
             cache.clear();

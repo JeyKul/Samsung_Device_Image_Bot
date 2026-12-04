@@ -27,6 +27,10 @@ impl Db {
              CREATE TABLE IF NOT EXISTS known (
                  model TEXT PRIMARY KEY, name TEXT NOT NULL, found INTEGER NOT NULL DEFAULT (unixepoch()));
              CREATE TABLE IF NOT EXISTS inline_photos (image TEXT PRIMARY KEY, file_id TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS colours (
+                 model TEXT NOT NULL, colour TEXT NOT NULL, product_code TEXT NOT NULL DEFAULT '',
+                 seen INTEGER NOT NULL DEFAULT (unixepoch()), PRIMARY KEY (model, colour));
+             INSERT OR IGNORE INTO colours (model, colour) SELECT model, colour FROM state;
              CREATE TABLE IF NOT EXISTS chats (chat_id INTEGER PRIMARY KEY, seen INTEGER NOT NULL DEFAULT (unixepoch()));",
         )?;
         Ok(Db(Mutex::new(c)))
@@ -216,5 +220,24 @@ impl Db {
     pub fn forget_chat(&self, chat: i64) -> Result<()> {
         self.conn().execute("DELETE FROM chats WHERE chat_id = ?1", params![chat])?;
         Ok(())
+    }
+
+    /// A colour of a model and the full product code Samsung gave for it
+    pub fn save_colour(&self, model: &str, colour: &str, product_code: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO colours (model, colour, product_code) VALUES (?1, ?2, ?3)
+             ON CONFLICT (model, colour) DO UPDATE SET seen = unixepoch(),
+                 product_code = CASE WHEN excluded.product_code = '' THEN product_code ELSE excluded.product_code END",
+            params![model, colour, product_code],
+        )?;
+        Ok(())
+    }
+
+    /// Every colour saved for a model: (colour, product code, '' if unknown)
+    pub fn saved_colours(&self, model: &str) -> Result<Vec<(String, String)>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT colour, product_code FROM colours WHERE model = ?1 ORDER BY colour")?;
+        let rows = st.query_map(params![model], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 }

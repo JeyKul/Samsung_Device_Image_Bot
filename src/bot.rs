@@ -332,7 +332,7 @@ impl Bot {
             // the PNG as a file
             "f" => {
                 self.tg.answer_callback(id, Some("Sending the PNG…")).await?;
-                let colours = self.samsung.colours(model, false).await?;
+                let colours = self.colours(model, false).await?;
                 let colour = colour.unwrap_or(NO_COLOUR);
                 if let Some(img) = colours.get(colour).and_then(|p| p.largest()) {
                     let png = png_with_credit(self.samsung.download(img).await?);
@@ -377,7 +377,7 @@ impl Bot {
         let Some((model, colour)) = target else {
             return self.tg.answer_inline(id, vec![], hint(&format!("No device \"{text}\""))).await;
         };
-        let colours = match self.samsung.colours(&model, false).await {
+        let colours = match self.colours(&model, false).await {
             Ok(c) => c,
             Err(e) => {
                 log::warn!("inline {model}: {e:#}");
@@ -474,12 +474,40 @@ impl Bot {
         Ok(f)
     }
 
+    /// Colours of a model, with the colours saved before; what Samsung answers is saved.
+    /// Samsung refuses the colour scan since 4 December 2026, so a colour's saved
+    /// product code is the only way left to its images.
+    async fn colours(&self, model: &str, fresh: bool) -> Result<crate::samsung::Colours> {
+        // a full product code (SM-S918BZKWXSP) is a colour of its model (SM-S918B)
+        let base = match colour_in_code(model) {
+            Some(_) => &model[..model.len() - 6],
+            None => model,
+        };
+        let saved: Vec<String> = self
+            .db
+            .saved_colours(base)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, code)| code)
+            .filter(|code| !code.is_empty())
+            .collect();
+        let colours = self.samsung.colours(model, fresh, &saved).await?;
+        for (colour, p) in &colours {
+            if colour != NO_COLOUR && model.starts_with("SM-") {
+                if let Err(e) = self.db.save_colour(base, colour, &p.model_code) {
+                    log::warn!("saving colour {base} {colour}: {e:#}");
+                }
+            }
+        }
+        Ok(colours)
+    }
+
     /// The 330x330 image of one colour, with a button per colour
     async fn show(&self, chat: i64, model: &str, colour: Option<&str>, edit: Option<i64>) -> Result<()> {
         if !valid_model(model) {
             return self.tg.send_message(chat, "Send a model number such as <code>SM-T970</code> or a product code such as <code>EI-T5600BBEGEU</code>.", None).await;
         }
-        let colours = match self.samsung.colours(model, false).await {
+        let colours = match self.colours(model, false).await {
             Ok(c) => c,
             Err(e) => return self.tg.send_message(chat, &format!("Samsung didn't answer: {}", esc(&e.to_string())), None).await,
         };
@@ -511,6 +539,12 @@ impl Bot {
         if generic {
             caption += "\n⚠️ Samsung only has a placeholder image so far. /watch to hear when real ones appear.";
         }
+        let base = colour_in_code(model).map_or(model, |_| &model[..model.len() - 6]);
+        let without: Vec<String> = self.db.saved_colours(base).unwrap_or_default().into_iter()
+            .map(|(c, _)| c).filter(|c| !colours.contains_key(c)).collect();
+        if !without.is_empty() {
+            caption += &format!("\nAlso comes in {} (no images: Samsung no longer lists those colours).", without.join(", "));
+        }
         caption += CREDIT;
 
         let markup = keyboard(model, &colours, &colour, generic);
@@ -525,7 +559,7 @@ impl Bot {
         if !valid_model(model) {
             return self.tg.send_message(chat, "Usage: /watch <code>SM-S958B</code>", None).await;
         }
-        let colours = match self.samsung.colours(model, true).await {
+        let colours = match self.colours(model, true).await {
             Ok(c) => c,
             Err(e) => return self.tg.send_message(chat, &format!("Samsung didn't answer: {}", esc(&e.to_string())), None).await,
         };
@@ -587,7 +621,7 @@ impl Bot {
     }
 
     async fn check_one(&self, model: &str) -> Result<bool> {
-        let colours = self.samsung.colours(model, true).await?;
+        let colours = self.colours(model, true).await?;
         if colours.is_empty() {
             return Ok(false); // nothing (yet, or for now): keep what was seen
         }
@@ -716,7 +750,7 @@ impl Bot {
             if self.db.is_known(&model)? {
                 continue;
             }
-            let colours = self.samsung.colours(&model, true).await?;
+            let colours = self.colours(&model, true).await?;
             let sizes: Vec<u64> = colours.values().filter_map(|p| p.largest().map(|i| i.size)).collect();
             let generic = looks_generic(&sizes);
             if seeded || generic {
