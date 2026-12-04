@@ -17,6 +17,8 @@ pub struct Config {
     pub channel: Option<i64>,
     /// Model number patterns for the device finder: ? (or #) = any digit
     pub discover: Vec<String>,
+    /// Chat that inline result photos are uploaded to (and deleted from) once, for their file_id
+    pub inline_cache: Option<i64>,
 }
 
 pub struct Bot {
@@ -24,6 +26,8 @@ pub struct Bot {
     pub samsung: Samsung,
     pub db: Db,
     pub cfg: Config,
+    /// The newest inline query per user: older ones, typed over, are dropped
+    pub inline_latest: std::sync::Mutex<std::collections::HashMap<i64, String>>,
 }
 
 const HELP: &str = "<b>Samsung Device Image</b>\n\
@@ -47,7 +51,8 @@ const ADMIN_HELP: &str = "\n\n<b>Admin</b>\n\
 /users – who is allowed\n\
 /checkall – run the daily check now\n\
 /discover – look for new devices now\n\
-/stats – watch counts";
+/stats – watch counts\n\
+/broadcast <code>text</code> – send a message (HTML) to every chat and user of the bot; you get it first as a test";
 
 fn unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -72,6 +77,8 @@ impl Bot {
             self.on_message(m).await
         } else if let Some(q) = u.get("callback_query") {
             self.on_callback(q).await
+        } else if let Some(q) = u.get("inline_query") {
+            self.on_inline(q).await
         } else {
             Ok(())
         }
@@ -109,6 +116,9 @@ impl Bot {
             return Ok(());
         }
 
+        if let Err(e) = self.db.seen(chat) {
+            log::warn!("recording chat {chat}: {e:#}");
+        }
         let admin = self.is_admin(user);
         let model_arg = || args.split_whitespace().next().unwrap_or("").to_uppercase();
         match cmd.as_str() {
@@ -156,7 +166,49 @@ impl Bot {
                 }
                 Ok(())
             }
-            "allow" | "disallow" | "users" | "checkall" | "discover" | "stats" if !admin => Ok(()),
+            "allow" | "disallow" | "users" | "checkall" | "discover" | "stats" | "broadcast" if !admin => Ok(()),
+            "broadcast" => {
+                if args.is_empty() {
+                    return self.tg.send_message(chat, "Usage: <code>/broadcast text</code> (HTML, new lines kept)", None).await;
+                }
+                // to this chat first: a mistake in the HTML stops it here
+                if let Err(e) = self.tg.send_message(chat, &args, None).await {
+                    return self.tg.send_message(chat, &format!("Not sent: {}", esc(&format!("{e:#}"))), None).await;
+                }
+                let mut chats = self.db.broadcast_chats()?;
+                chats.extend(self.cfg.channel);
+                chats.sort();
+                chats.dedup();
+                chats.retain(|&c| c != chat);
+                self.tg.send_message(chat, &format!("☝️ Sending that to {} chats…", chats.len()), None).await?;
+                let bot = self.clone();
+                tokio::spawn(async move {
+                    let (mut sent, mut gone, mut failed) = (0, 0, 0);
+                    for c in chats {
+                        match bot.tg.send_message(c, &args, None).await {
+                            Ok(()) => sent += 1,
+                            Err(e) => {
+                                let e = format!("{e:#}");
+                                log::info!("broadcast to {c}: {e}");
+                                // blocked, deleted, kicked, or never started the bot
+                                if e.contains("Forbidden") || e.contains("chat not found") {
+                                    gone += 1;
+                                    let _ = bot.db.forget_chat(c);
+                                } else {
+                                    failed += 1;
+                                }
+                            }
+                        }
+                        // Telegram allows about 30 messages a second
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    let text = format!("Broadcast done: {sent} sent, {gone} unreachable (blocked the bot or never started it), {failed} failed.");
+                    if let Err(e) = bot.tg.send_message(chat, &text, None).await {
+                        log::warn!("{e:#}");
+                    }
+                });
+                Ok(())
+            }
             "discover" => {
                 self.tg.send_message(chat, "Looking for new devices…", None).await?;
                 let text = match self.discover().await {
@@ -220,6 +272,9 @@ impl Bot {
         if !self.may_use(chat, user) {
             return self.tg.answer_callback(id, Some("Not allowed")).await;
         }
+        if let Err(e) = self.db.seen(chat) {
+            log::warn!("recording chat {chat}: {e:#}");
+        }
         let data = q["data"].as_str().unwrap_or("");
         let mut parts = data.splitn(3, ':');
         let (kind, model, colour) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next());
@@ -246,6 +301,131 @@ impl Bot {
             }
             _ => self.tg.answer_callback(id, None).await,
         }
+    }
+
+    /// @bot SM-S958B [ZK], @bot Galaxy S27 Ultra [ZK]: a photo per colour (or the one asked for)
+    async fn on_inline(&self, q: &Value) -> Result<()> {
+        let id = q["id"].as_str().context("no inline query id")?;
+        let user = q["from"]["id"].as_i64().unwrap_or(0);
+        let text = q["query"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+        log::info!("inline query from {user}: {text:?}");
+        let hint = |t: &str| Some(json!({"text": t, "start_parameter": "inline"}));
+        if !self.may_use(user, user) {
+            return self.tg.answer_inline(id, vec![], hint("This bot is private")).await;
+        }
+        if let Err(e) = self.db.seen(user) {
+            log::warn!("recording user {user}: {e:#}");
+        }
+        if text.len() < 3 {
+            return self.tg.answer_inline(id, vec![], hint("Type a model (SM-S958B) or name, then a colour (ZK)")).await;
+        }
+
+        // Telegram sends a query per keystroke: wait, and drop this one if a newer one came
+        self.inline_latest.lock().unwrap_or_else(|e| e.into_inner()).insert(user, id.to_string());
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        if self.inline_latest.lock().unwrap_or_else(|e| e.into_inner()).get(&user).map(String::as_str) != Some(id) {
+            return Ok(());
+        }
+
+        let target = self.inline_target(&text)?;
+        log::info!("inline {text:?}: {target:?}");
+        let Some((model, colour)) = target else {
+            return self.tg.answer_inline(id, vec![], hint(&format!("No device \"{text}\""))).await;
+        };
+        let colours = match self.samsung.colours(&model, false).await {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("inline {model}: {e:#}");
+                return self.tg.answer_inline(id, vec![], hint("Samsung didn't answer, try again")).await;
+            }
+        };
+        if colours.is_empty() {
+            return self.tg.answer_inline(id, vec![], hint(&format!("Samsung has no product data for {model}"))).await;
+        }
+        let wanted = colour.or_else(|| colour_in_code(&model));
+        let sizes: Vec<u64> = colours.values().filter_map(|p| p.largest().map(|i| i.size)).collect();
+        let generic = looks_generic(&sizes);
+        // the asked-for colour alone; without one (or one Samsung lacks) every colour, black first
+        let picked: Vec<&String> = match wanted.as_deref() {
+            Some(w) if colours.contains_key(w) => colours.keys().filter(|c| c.as_str() == w).collect(),
+            _ => {
+                let mut all: Vec<&String> = colours.keys().collect();
+                all.sort_by_key(|c| c.as_str() != "ZK");
+                all
+            }
+        };
+
+        let (colours_ref, model_ref) = (&colours, &model);
+        let photos = futures::future::join_all(picked.iter().take(50).map(|c| async move {
+            let product = &colours_ref[c.as_str()];
+            let img = product.largest()?;
+            match self.inline_photo(model_ref, c, img).await {
+                Ok(f) => Some((c.to_string(), product, f)),
+                Err(e) => {
+                    log::warn!("inline photo {model_ref} {c}: {e:#}");
+                    None
+                }
+            }
+        }))
+        .await;
+        let results: Vec<Value> = photos
+            .into_iter()
+            .flatten()
+            .map(|(c, p, file_id)| {
+                let mut caption = format!("<b>{}</b>\n<code>{}</code>", esc(&p.marketing_name), esc(&p.model_code));
+                if c != NO_COLOUR {
+                    caption += &format!(" · colour {c}");
+                }
+                if generic {
+                    caption += "\n⚠️ Samsung only has a placeholder image so far.";
+                }
+                json!({
+                    "type": "photo", "id": format!("{model}:{c}").chars().take(64).collect::<String>(),
+                    "photo_file_id": file_id, "title": format!("{} {c}", p.marketing_name),
+                    "caption": caption, "parse_mode": "HTML",
+                })
+            })
+            .collect();
+        let button = match wanted {
+            Some(w) if !colours.contains_key(&w) => hint(&format!("No colour {w}; has {}", colours_line(&colours.keys().collect::<Vec<_>>()))),
+            _ => None,
+        };
+        log::info!("inline {model}: {} results", results.len());
+        self.tg.answer_inline(id, results, button).await
+    }
+
+    /// Model and colour from an inline query: "SM-S958B ZK", "sm-s958b", "Galaxy S27 Ultra ZK", "S27 Ultra"
+    fn inline_target(&self, text: &str) -> Result<Option<(String, Option<String>)>> {
+        let words: Vec<&str> = text.split(' ').collect();
+        let last = words.last().map(|w| w.to_uppercase()).unwrap_or_default();
+        let is_colour = words.len() > 1 && last.len() == 2 && last.bytes().all(|b| b.is_ascii_uppercase());
+        let model = words[0].to_uppercase();
+        if valid_model(&model) && model.bytes().any(|b| b.is_ascii_digit()) && (words.len() == 1 || (words.len() == 2 && is_colour)) {
+            return Ok(Some((model, is_colour.then_some(last))));
+        }
+        // a name: the whole text ("Galaxy Tab S9 FE"), else without a colour at the end
+        if let Some((m, _)) = self.db.find_by_name(text)? {
+            return Ok(Some((m, None)));
+        }
+        if is_colour {
+            if let Some((m, _)) = self.db.find_by_name(&words[..words.len() - 1].join(" "))? {
+                return Ok(Some((m, Some(last))));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The file_id of an image, uploading it once
+    async fn inline_photo(&self, model: &str, colour: &str, img: &crate::samsung::Image) -> Result<String> {
+        let key = format!("{}|{}", img.download, img.size);
+        if let Some(f) = self.db.inline_photo(&key)? {
+            return Ok(f);
+        }
+        let chat = self.cfg.inline_cache.or(self.cfg.admins.first().copied()).context("no INLINE_CACHE_CHAT or admin to upload to")?;
+        let png = self.samsung.download(img).await?;
+        let f = self.tg.photo_file_id(chat, png, &file_name(model, colour)).await?;
+        self.db.set_inline_photo(&key, &f)?;
+        Ok(f)
     }
 
     /// The 330x330 image of one colour, with a button per colour

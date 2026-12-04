@@ -25,7 +25,9 @@ impl Db {
              CREATE TABLE IF NOT EXISTS allowed (chat_id INTEGER PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));
              CREATE TABLE IF NOT EXISTS subscribers (chat_id INTEGER PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));
              CREATE TABLE IF NOT EXISTS known (
-                 model TEXT PRIMARY KEY, name TEXT NOT NULL, found INTEGER NOT NULL DEFAULT (unixepoch()));",
+                 model TEXT PRIMARY KEY, name TEXT NOT NULL, found INTEGER NOT NULL DEFAULT (unixepoch()));
+             CREATE TABLE IF NOT EXISTS inline_photos (image TEXT PRIMARY KEY, file_id TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS chats (chat_id INTEGER PRIMARY KEY, seen INTEGER NOT NULL DEFAULT (unixepoch()));",
         )?;
         Ok(Db(Mutex::new(c)))
     }
@@ -167,6 +169,52 @@ impl Db {
             "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    /// The model whose marketing name best matches (the shortest name containing it)
+    pub fn find_by_name(&self, name: &str) -> Result<Option<(String, String)>> {
+        let like = format!("%{}%", name.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT model, name FROM known WHERE name LIKE ?1 ESCAPE '\\' ORDER BY length(name), model LIMIT 1",
+                params![like],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Telegram's file_id of an image already uploaded for inline results
+    pub fn inline_photo(&self, image: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT file_id FROM inline_photos WHERE image = ?1", params![image], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_inline_photo(&self, image: &str, file_id: &str) -> Result<()> {
+        self.conn().execute("INSERT OR REPLACE INTO inline_photos (image, file_id) VALUES (?1, ?2)", params![image, file_id])?;
+        Ok(())
+    }
+
+    /// Every chat and user that used the bot, for /broadcast
+    pub fn seen(&self, chat: i64) -> Result<()> {
+        self.conn().execute("INSERT OR IGNORE INTO chats (chat_id) VALUES (?1)", params![chat])?;
+        Ok(())
+    }
+
+    /// Everyone /broadcast reaches: chats that used the bot, watch, subscribe or are allowed
+    pub fn broadcast_chats(&self) -> Result<Vec<i64>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT chat_id FROM chats UNION SELECT chat_id FROM watches UNION SELECT chat_id FROM subscribers \
+             UNION SELECT chat_id FROM allowed",
+        )?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// A chat that blocked the bot or is gone
+    pub fn forget_chat(&self, chat: i64) -> Result<()> {
+        self.conn().execute("DELETE FROM chats WHERE chat_id = ?1", params![chat])?;
         Ok(())
     }
 }

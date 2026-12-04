@@ -45,12 +45,14 @@ async fn main() -> Result<()> {
         Some(c) => Some(tg.chat_id(&c).await.with_context(|| format!("CHANNEL_ID {c}: is the bot an admin there?"))?),
         None => None,
     };
+    let inline_cache = env("INLINE_CACHE_CHAT").and_then(|v| v.parse::<i64>().ok());
 
     let bot = Arc::new(Bot {
         tg,
         samsung: samsung::Samsung::new(),
         db: db::Db::open(&db_path).with_context(|| format!("opening {db_path}"))?,
-        cfg: Config { admins, public, check_every: Duration::from_secs(hours * 3600), channel, discover },
+        cfg: Config { admins, public, check_every: Duration::from_secs(hours * 3600), channel, discover, inline_cache },
+        inline_latest: Default::default(),
     });
 
     let me = bot.tg.call("getMe", json!({})).await.context("Telegram rejected the token")?;

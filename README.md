@@ -43,6 +43,10 @@ are in [LICENSE](LICENSE).
 | `/subscribe` | get every new device the finder finds, as an album with all colours, and again when real images replace a placeholder |
 | `/unsubscribe` | stop that |
 
+**Inline mode:** type `@yourbot SM-S958B` (or a name like `Galaxy S27 Ultra`,
+optionally followed by a colour such as `ZK`) in any chat and pick an image to
+send. Turn it on with @BotFather → `/setinline`.
+
 All of it works in private chats, groups and channels. In a group, add the bot
 and use the commands with `/` (Telegram doesn't pass other group messages to
 bots). In a channel, make the bot an admin that may post, then post
@@ -85,6 +89,7 @@ Settings (`.env`):
 | `PUBLIC` | `true`: anyone may use the bot; `false` (default): admins and allowed chats |
 | `CHANNEL_ID` | your own channel (`@name` or `-100…` ID), always subscribed; with no channel and no subscribers the admins get the finds |
 | `DISCOVER` | device finder patterns, each `?` any digit; default `SM-S???B,SM-A???B,SM-M???B,SM-F???B,SM-X???,SM-X???B,SM-T???`; `OFF` to disable |
+| `INLINE_CACHE_CHAT` | chat (numeric ID) that inline-mode images are uploaded to once and deleted from again; default: the first admin |
 | `CHECK_INTERVAL_HOURS` | default `24` |
 | `DATABASE_PATH` | default `bot.db` |
 | `RUST_LOG` | default `info` |

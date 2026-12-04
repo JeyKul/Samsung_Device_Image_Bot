@@ -43,7 +43,7 @@ impl Telegram {
 
     pub async fn get_updates(&self, offset: i64) -> Result<Vec<Value>> {
         let r = self
-            .call("getUpdates", json!({"offset": offset, "timeout": 50, "allowed_updates": ["message", "channel_post", "callback_query"]}))
+            .call("getUpdates", json!({"offset": offset, "timeout": 50, "allowed_updates": ["message", "channel_post", "callback_query", "inline_query"]}))
             .await?;
         Ok(r.as_array().cloned().unwrap_or_default())
     }
@@ -131,6 +131,32 @@ impl Telegram {
     pub async fn send_document(&self, chat: i64, png: Vec<u8>, name: &str) -> Result<()> {
         let form = Form::new().text("chat_id", chat.to_string()).part("document", Self::png(png, name)?);
         self.upload("sendDocument", form).await.map(|_| ())
+    }
+
+    /// Uploads a photo to a chat and deletes the message again, for its file_id:
+    /// inline results can only show photos Telegram already has (or a public URL)
+    pub async fn photo_file_id(&self, chat: i64, png: Vec<u8>, name: &str) -> Result<String> {
+        let form = Form::new()
+            .text("chat_id", chat.to_string())
+            .text("disable_notification", "true")
+            .part("photo", Self::png(png, name)?);
+        let m = self.upload("sendPhoto", form).await?;
+        if let Some(id) = m["message_id"].as_i64() {
+            if let Err(e) = self.call("deleteMessage", json!({"chat_id": chat, "message_id": id})).await {
+                log::warn!("deleting inline upload: {e:#}");
+            }
+        }
+        // sizes come smallest first
+        m["photo"].as_array().and_then(|p| p.last()).and_then(|p| p["file_id"].as_str()).map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("sendPhoto: no file_id"))
+    }
+
+    pub async fn answer_inline(&self, id: &str, results: Vec<Value>, button: Option<Value>) -> Result<()> {
+        let mut body = json!({"inline_query_id": id, "results": results, "cache_time": 300});
+        if let Some(b) = button {
+            body["button"] = b;
+        }
+        self.call("answerInlineQuery", body).await.map(|_| ())
     }
 
     pub async fn answer_callback(&self, id: &str, text: Option<&str>) -> Result<()> {
