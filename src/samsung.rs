@@ -313,7 +313,16 @@ impl Samsung {
     async fn lookup(&self, model: &str) -> Result<Colours> {
         // the colour scan refuses names outside SM- (400 "Invalid request body")
         if model.starts_with("SM-") {
-            let c = self.scan(model).await?;
+            // since 4 December 2026 Samsung refuses the colour scan to device tokens
+            // (403 "allowedScope: scpm.device"): then only the default colour
+            let c = match self.scan(model).await {
+                Ok(c) => c,
+                Err(e) if format!("{e:#}").contains("403") => {
+                    log::debug!("colour scan {model}: {e:#}");
+                    Colours::new()
+                }
+                Err(e) => return Err(e),
+            };
             if !c.is_empty() {
                 return Ok(c);
             }
