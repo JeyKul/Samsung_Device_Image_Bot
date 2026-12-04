@@ -3,7 +3,7 @@ name = "samsung-device-image-bot"
 version = "0.1.0"
 edition = "2021"
 description = "Telegram bot for official Samsung product images, with a daily watcher for new ones"
-license = "MIT"
+license-file = "LICENSE"
 
 [dependencies]
 anyhow = "1"

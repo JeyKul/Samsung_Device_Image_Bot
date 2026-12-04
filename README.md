@@ -18,16 +18,18 @@ The Samsung API is described in
 has the same lookup as a website. Written in Rust; the database is one SQLite
 file next to the bot.
 
-## Using it commercially
+## Credit required
 
-Free to use. If you use an image or anything else you got through this bot in
-commercial work (an article, a video, a shop listing, an ad, an app), name it
-there, for example:
+Free to use, but wherever you use it, name it. If you publish or show an
+image or anything else you got through this bot (an article, a post, a video,
+a shop listing, an ad, an app, a website), credit it there:
 
-> Image: Samsung Device Image (github.com/JeyKul/Samsung_Device_Image)
+> Image: Samsung Device Image by JeyKul (github.com/JeyKul/Samsung_Device_Image)
 
-A credit in the caption, the description or the image's source line is
-enough. The images themselves still belong to Samsung.
+A line in the caption, the description, the credits or the image's source line
+is enough. A website, app or bot built on this code must show the same credit
+to its users. The images themselves still belong to Samsung. The full terms
+are in [LICENSE](LICENSE).
 
 ## Commands
 
@@ -124,3 +126,8 @@ models that still show a placeholder; after that, every new model is posted
 and watched.
 
 The images belong to Samsung.
+
+## License
+
+MIT with an attribution clause: see [LICENSE](LICENSE). Credit
+"Samsung Device Image by JeyKul" wherever you use it.
