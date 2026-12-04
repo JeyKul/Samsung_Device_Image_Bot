@@ -18,6 +18,17 @@ The Samsung API is described in
 has the same lookup as a website. Written in Rust; the database is one SQLite
 file next to the bot.
 
+## Using it commercially
+
+Free to use. If you use an image or anything else you got through this bot in
+commercial work (an article, a video, a shop listing, an ad, an app), name it
+there, for example:
+
+> Image: Samsung Device Image (github.com/JeyKul/Samsung_Device_Image)
+
+A credit in the caption, the description or the image's source line is
+enough. The images themselves still belong to Samsung.
+
 ## Commands
 
 | Command | |
@@ -51,6 +62,7 @@ Admins (`ADMIN_USER_IDS`) also have:
 | `/checkall` | run the daily check now |
 | `/discover` | run the device finder now |
 | `/stats` | watch counts, last check |
+| `/broadcast text` | send a message (HTML) to everyone who has used the bot (`/start`, a command, a button or an inline search) and to every watching, subscribed or allowed chat; you get it first, so broken HTML stops it there |
 
 Someone who isn't allowed gets their ID from the bot, to send to an admin.
 
