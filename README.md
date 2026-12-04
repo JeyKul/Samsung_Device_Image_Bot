@@ -31,6 +31,9 @@ is enough. A website, app or bot built on this code must show the same credit
 to its users. The images themselves still belong to Samsung. The full terms
 are in [LICENSE](LICENSE).
 
+Every image the bot sends has the credit in its caption, and the original PNG
+files carry it inside them (PNG text chunks `Source`, `Copyright`, `Disclaimer`).
+
 ## Commands
 
 | Command | |

@@ -43,7 +43,52 @@ Send a model number, or:\n\
 Galaxy phones, tablets and wearables: the model number (<code>SM-T970</code>). A full product code \
 (<code>SM-S918BZKWXSP</code>) opens in the device's own colour.\n\
 Galaxy Books, SmartTags, TVs and appliances: the full product code from the label or box \
-(<code>NP960XFG-KA1US</code>, <code>EI-T5600BBEGEU</code>, <code>RF23A9771SR/AA</code>).";
+(<code>NP960XFG-KA1US</code>, <code>EI-T5600BBEGEU</code>, <code>RF23A9771SR/AA</code>).\n\n\
+<b>Credit required:</b> free to use, but wherever you publish an image from this bot (articles, posts, videos, \
+shop listings, ads, apps), credit it there: <i>Image: Samsung Device Image by JeyKul \
+(github.com/JeyKul/Samsung_Device_Image)</i>. The images themselves belong to Samsung.";
+
+/// Under every image the bot sends
+const CREDIT: &str = "\n\n📝 Credit required: <a href=\"https://github.com/JeyKul/Samsung_Device_Image\">Samsung Device Image by JeyKul</a>";
+
+/// The credit, also inside the PNG files the bot sends (tEXt chunks, as exiftool and image viewers show them)
+const PNG_CREDIT: [(&str, &str); 3] = [
+    ("Source", "Samsung Device Image by JeyKul - https://github.com/JeyKul/Samsung_Device_Image"),
+    ("Copyright", "Image (c) Samsung Electronics Co., Ltd."),
+    ("Disclaimer", "Credit \"Samsung Device Image by JeyKul\" wherever this image is published. See https://github.com/JeyKul/Samsung_Device_Image/blob/main/LICENSE"),
+];
+
+/// The PNG with the credit as text chunks right after its header (IHDR)
+pub fn png_with_credit(png: Vec<u8>) -> Vec<u8> {
+    const SIG: usize = 8;
+    if png.len() < SIG + 25 || &png[1..4] != b"PNG" || &png[12..16] != b"IHDR" {
+        return png;
+    }
+    let ihdr_end = SIG + 8 + 13 + 4;
+    let mut out = png[..ihdr_end].to_vec();
+    for (key, text) in PNG_CREDIT {
+        let mut data = b"tEXt".to_vec();
+        data.extend_from_slice(key.as_bytes());
+        data.push(0);
+        data.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(&((data.len() - 4) as u32).to_be_bytes());
+        out.extend_from_slice(&data);
+        out.extend_from_slice(&crc32(&data).to_be_bytes());
+    }
+    out.extend_from_slice(&png[ihdr_end..]);
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
 
 const ADMIN_HELP: &str = "\n\n<b>Admin</b>\n\
 /allow <code>ID</code> – let a user or group use the bot (in a group: /allow alone)\n\
@@ -290,8 +335,8 @@ impl Bot {
                 let colours = self.samsung.colours(model, false).await?;
                 let colour = colour.unwrap_or(NO_COLOUR);
                 if let Some(img) = colours.get(colour).and_then(|p| p.largest()) {
-                    let png = self.samsung.download(img).await?;
-                    self.tg.send_document(chat, png, &file_name(model, colour)).await?;
+                    let png = png_with_credit(self.samsung.download(img).await?);
+                    self.tg.send_document(chat, png, &file_name(model, colour), CREDIT.trim_start()).await?;
                 }
                 Ok(())
             }
@@ -379,6 +424,7 @@ impl Bot {
                 if generic {
                     caption += "\n⚠️ Samsung only has a placeholder image so far.";
                 }
+                caption += CREDIT;
                 json!({
                     "type": "photo", "id": format!("{model}:{c}").chars().take(64).collect::<String>(),
                     "photo_file_id": file_id, "title": format!("{} {c}", p.marketing_name),
@@ -465,6 +511,7 @@ impl Bot {
         if generic {
             caption += "\n⚠️ Samsung only has a placeholder image so far. /watch to hear when real ones appear.";
         }
+        caption += CREDIT;
 
         let markup = keyboard(model, &colours, &colour, generic);
         let name = file_name(model, &colour);
@@ -632,6 +679,7 @@ impl Bot {
         if looks_generic(&sizes) {
             caption += "\n\n⚠️ Placeholder images so far; watching for the real ones.";
         }
+        caption += CREDIT;
         self.tg.send_album(chat, photos, &caption).await
     }
 
@@ -763,4 +811,21 @@ fn keyboard(model: &str, colours: &Colours, current: &str, generic: bool) -> Val
     }
     rows.push(last);
     json!({ "inline_keyboard": rows })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn png_credit_chunks() {
+        assert_eq!(super::crc32(b"IEND"), 0xAE42_6082);
+        // 1x1 PNG
+        let png: Vec<u8> = [
+            &b"\x89PNG\r\n\x1a\n"[..],
+            b"\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89",
+            b"\0\0\0\0IEND\xae\x42\x60\x82",
+        ]
+        .concat();
+        let out = super::png_with_credit(png.clone());
+        assert!(out.len() > png.len());
+    }
 }

@@ -128,8 +128,12 @@ impl Telegram {
     }
 
     /// The PNG as a file: Telegram turns photos into JPEGs and drops transparency
-    pub async fn send_document(&self, chat: i64, png: Vec<u8>, name: &str) -> Result<()> {
-        let form = Form::new().text("chat_id", chat.to_string()).part("document", Self::png(png, name)?);
+    pub async fn send_document(&self, chat: i64, png: Vec<u8>, name: &str, caption: &str) -> Result<()> {
+        let form = Form::new()
+            .text("chat_id", chat.to_string())
+            .text("caption", caption.to_string())
+            .text("parse_mode", "HTML")
+            .part("document", Self::png(png, name)?);
         self.upload("sendDocument", form).await.map(|_| ())
     }
 
