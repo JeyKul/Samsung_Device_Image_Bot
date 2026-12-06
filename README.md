@@ -13,9 +13,10 @@ from Samsung's servers. It also watches models and finds new devices:
   each series (`SM-S???B`: `SM-S000B` to `SM-S999B`; by default Galaxy S, A, M,
   Z Fold/Flip and Tab) and posts the new ones, with every colour, to a channel.
 
-The Samsung API is described in
-[Samsung_Device_Image](https://github.com/JeyKul/Samsung_Device_Image), which
-has the same lookup as a website. Written in Rust; the database is one SQLite
+How it finds the images is under [Where the images come
+from](#where-the-images-come-from);
+[Samsung_Device_Image](https://github.com/JeyKul/Samsung_Device_Image) has the
+same lookup as a website. Written in Rust; the database is one SQLite
 file next to the bot.
 
 ## Credit required
@@ -59,7 +60,8 @@ for an admin to `/allow`.
 Galaxy phones, tablets and wearables: the model number (`SM-T970`). A full
 product code (`SM-S918BZKWXSP`) opens in the device's own colour. Galaxy
 Books, SmartTags, TVs and appliances: the full product code from the label or
-box (`NP960XFG-KA1US`, `EI-T5600BBEGEU`, `RF23A9771SR/AA`).
+box (`NP960XFG-KA1US`, `EI-T5600BBEGEU`, `RF23A9771SR/AA`); a Galaxy Book also
+by its bare model number (`NP750XQA`).
 
 Admins (`ADMIN_USER_IDS`) also have:
 
@@ -133,13 +135,31 @@ exist. A pattern's first run only records what is already there, watching the
 models that still show a placeholder; after that, every new model is posted
 and watched.
 
-Since **4 December 2026** Samsung answers the colour-list call with `403
-allowedScope: scpm.device` for this token, so the bot rebuilds the list from
-the model's default full product code instead (swapping its colour letters and
-looking up by product code, which Samsung still allows). Every colour it finds
-is saved with its product code, so saved colours keep working even if Samsung
-tightens this further. The colour-list call is still tried first, so full
-colours return automatically if Samsung lifts the restriction.
+## Where the images come from
+
+The bot asks Samsung as little as it can (the same method as
+[Samsung_Device_Image](https://github.com/JeyKul/Samsung_Device_Image), and as
+the device picture in [Galaxy Companion](https://github.com/agcarbajo/galaxy-companion)):
+
+1. **Which colours exist:** one request to Samsung's public support search
+   for the model (the UK, German or Indian storefront; the US one for `U`/`U1`/`W`
+   models, Korea for `N`, China and Hong Kong for `SM-?####`). It lists the
+   model's real retail codes (`SM-S928BZKGEUB`, ...), whose two letters after
+   the model are the colour. Korea's search answers five codes at most, so for
+   Korean models the bot reads Samsung Korea's support sitemap, at most once a day.
+2. **The images:** for each colour, one small JSON from the public product
+   store Samsung Account uses for device pictures
+   (`https://resources.samsungosp.com/v1/products/<code>.json`, static files on
+   CloudFront, no account or token), and a HEAD request for the image size.
+3. **Only what the store lacks** (an unreleased model with Samsung's
+   placeholder, or a colour the store has under no code tried) goes to the
+   product API Samsung's Settings app uses, with a made-up device's token, as
+   one batched request for real codes. The device finder uses that API too,
+   100 model numbers per request.
+
+No colour codes are guessed any more: the old way asked Samsung's product API
+about all 676 two-letter codes for every model. Every colour found is saved
+with its product code, so a colour a storefront stops listing still works.
 
 The images belong to Samsung.
 

@@ -1,6 +1,16 @@
-//! Samsung's product API, as Samsung's Settings app uses it through SCPMAgent
-//! (com.samsung.android.scpm). No Samsung account: a made-up device registers
-//! for a device token. Full write-up: https://github.com/JeyKul/Samsung_Device_Image
+//! Samsung's product images, asked for as sparingly as possible:
+//!
+//! 1. The model's real retail codes (SM-S928BZKGEUB, ...) come from Samsung's
+//!    public support search, one request per model, so no colour is guessed.
+//! 2. Each colour's images come from the public product store Samsung Account
+//!    uses (resources.samsungosp.com, static files on CloudFront): no account,
+//!    no token, one small JSON per colour.
+//! 3. Only what the store lacks (unreleased models, placeholders) goes to the
+//!    product API Samsung's Settings app uses through SCPMAgent
+//!    (com.samsung.android.scpm), with a made-up device's token, and then as
+//!    one batched request for real codes.
+//!
+//! Full write-up: https://github.com/JeyKul/Samsung_Device_Image
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -19,6 +29,27 @@ const RELEASE: &str = "11";
 const CSC: &str = "DBT";
 const CC3: &str = "DEU";
 
+/// Samsung Account's public product store: <code>.json names the PNGs
+const STORE: &str = "https://resources.samsungosp.com/v1/products/";
+/// Samsung's support search, per storefront (siteCd); the US and Korea have their own
+const SUPPORT: &str = "https://esapi.samsung.com/support/search/suggestdetail/v6";
+const US_SUPPORT: &str = "https://www.samsung.com/us/api/support/v2/accounts/me/search/query";
+const KOREA_SUPPORT: &str = "https://sribsrch.ecom.samsung.com/estoresearch-api/v1/scom/sec/suggestedSupportSearch";
+const PUBLIC_UA: &str = "SamsungDeviceImage/1.0 (+https://github.com/JeyKul/Samsung_Device_Image)";
+/// Markets (the last three letters of a retail code) the store most often keeps
+/// a colour under, most likely first (from Galaxy Companion's device_image.py)
+const MARKETS: [&str; 20] = [
+    "EUB", "XAR", "XSA", "KOO", "INS", "EUX", "XEF", "DBT", "XEO", "ITV", "XEU", "PHE", "XXV", "XID", "ZTO", "XME", "XNZ",
+    "TGY", "XTC", "CHN",
+];
+/// Retail codes tried in the store per colour before the product API is asked
+const STORE_TRIES: usize = 4;
+/// Samsung Korea's support sitemap: its search answers five codes at most
+const KOREA_SITEMAP: &str = "https://www.samsung.com/sec/support/sitemap.xml";
+const SITEMAP_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Pages of support search results read per storefront at most
+const SEARCH_PAGES: usize = 5;
+
 /// Colour key of a product without colour variants (Galaxy Book, SmartTag, TV, ...)
 pub const NO_COLOUR: &str = "00";
 /// How long a lookup is reused for /image (the watcher always asks fresh)
@@ -27,7 +58,9 @@ const LOOKUP_TTL: Duration = Duration::from_secs(6 * 3600);
 #[derive(Clone, Debug)]
 pub struct Image {
     pub size: u64,
+    /// A public store URL, or a product API path that needs the token
     pub download: String,
+    pub public: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +90,8 @@ pub struct Samsung {
     http: reqwest::Client,
     session: Mutex<Option<Session>>,
     cache: Mutex<HashMap<String, (Instant, Colours)>>,
+    /// Retail codes in Samsung Korea's support sitemap, read at most once a day
+    korea: Mutex<Option<(Instant, Vec<String>)>>,
 }
 
 fn ua(lib: &str, ver: &str) -> String {
@@ -96,6 +131,7 @@ fn parse_product(v: &Value) -> Option<Product> {
             Some(Image {
                 size: i["file"]["size"].as_u64()?,
                 download: i["file"]["downloadApi"].as_str()?.to_string(),
+                public: false,
             })
         })
         .collect();
@@ -151,12 +187,102 @@ pub fn looks_generic(sizes: &[u64]) -> bool {
     }
 }
 
+
+/// Model-number prefixes a retail code of this model starts with: Wi-Fi tablets,
+/// watches and earbuds add an N (SM-T970 -> SM-T970NDBEEUB), US unlocked
+/// models drop the 1 (SM-S928U1 -> SM-S928UZKAXAA)
+fn retail_prefixes(model: &str) -> Vec<String> {
+    let mut p = vec![model.to_string()];
+    if let Some(m) = model.strip_suffix("U1") {
+        p.push(format!("{m}U"));
+    }
+    let b = model.as_bytes();
+    if b.len() == 7 && model.starts_with("SM-") && matches!(b[3], b'R' | b'T' | b'X') && b[4..].iter().all(u8::is_ascii_digit) {
+        p.push(format!("{model}N"));
+    }
+    p
+}
+
+/// A retail code of this model: one of its prefixes and six letters or digits
+fn is_retail_code(prefixes: &[String], code: &str) -> bool {
+    prefixes.iter().any(|p| {
+        code.strip_prefix(p.as_str())
+            .is_some_and(|rest| rest.len() == 6 && rest.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+    })
+}
+
+/// The colour of a retail code: the two letters before its last four (SM-S928BZKGEUB: ZK)
+fn retail_colour(code: &str) -> Option<String> {
+    let c = code.get(code.len().checked_sub(6)?..code.len() - 4)?;
+    c.bytes().all(|x| x.is_ascii_uppercase()).then(|| c.to_string())
+}
+
+/// The model of a Galaxy Book: two letters, three digits, two to four letters
+/// or digits (NP750XQA), bare or from a full code (NP750XQA-KB1UK -> NP750XQA)
+fn laptop_model(code: &str) -> Option<&str> {
+    let m = code.split('-').next()?;
+    let b = m.as_bytes();
+    ((7..=9).contains(&b.len())
+        && b[..2].iter().all(u8::is_ascii_uppercase)
+        && b[2..5].iter().all(u8::is_ascii_digit)
+        && b[5..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+    .then_some(m)
+}
+
+/// A full code of this Galaxy Book model: model, "-", three to six letters or digits (NP750XQA-KB1UK)
+fn is_laptop_code(model: &str, code: &str) -> bool {
+    code.strip_prefix(model)
+        .and_then(|r| r.strip_prefix('-'))
+        .is_some_and(|r| (3..=6).contains(&r.len()) && r.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+}
+
+/// Support storefronts likely to list this model, most likely first
+fn storefronts(model: &str) -> &'static [&'static str] {
+    if !model.starts_with("SM-") {
+        return &["uk", "us", "de"]; // Galaxy Book
+    }
+    let digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
+    let tail = model.as_bytes().get(4..).unwrap_or_default(); // after "SM-" and the series letter
+    if tail.len() == 4 && digits(tail) {
+        &["cn", "hk"] // SM-S9280: China
+    } else if tail.len() == 4 && digits(&tail[..3]) && tail[3] == b'N' {
+        &["sec"] // SM-S928N: Korea
+    } else if model.ends_with('U') || model.ends_with("U1") || model.ends_with('W') {
+        &["us"]
+    } else {
+        &["uk", "de", "in"]
+    }
+}
+
+/// The model codes a support sitemap links to (/support/model/SM-S928NZKEKOO/)
+fn sitemap_codes(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find("/support/model") {
+        rest = &rest[at + "/support/model".len()..];
+        if let Some(tail) = rest.strip_prefix('/').or_else(|| rest.strip_prefix('.')) {
+            let end = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(tail.len());
+            if end > 0 {
+                out.push(tail[..end].to_ascii_uppercase());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn market_rank(code: &str) -> usize {
+    MARKETS.iter().position(|m| code.ends_with(m)).unwrap_or(MARKETS.len())
+}
+
 impl Samsung {
     pub fn new() -> Self {
         Samsung {
             http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build().expect("HTTP client"),
             session: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
+            korea: Mutex::new(None),
         }
     }
 
@@ -258,38 +384,187 @@ impl Samsung {
         Ok(r.json().await?)
     }
 
-    /// Every colour Samsung has images of. There is no listing call, so all 676
-    /// two-letter codes are asked for, 100 per request (Samsung's maximum).
-    async fn scan(&self, model: &str) -> Result<Colours> {
-        let codes: Vec<String> = (b'A'..=b'Z')
-            .flat_map(|a| (b'A'..=b'Z').map(move |b| format!("{}{}", a as char, b as char)))
-            .collect();
-        let requests = codes.chunks(100).map(|chunk| {
-            let pairs: Vec<Value> = chunk.iter().map(|c| json!({"modelName": model, "color": c})).collect();
-            self.post("/pki/v2/products/fetch-by-model-names-and-colors", json!({"modelNamesAndColors": pairs}))
-        });
-        let mut found = Colours::new();
-        for j in futures::future::try_join_all(requests).await? {
-            if let Some(obj) = j["products"][model].as_object() {
-                for (c, p) in obj {
-                    if let Some(p) = parse_product(p) {
-                        found.insert(c.clone(), p);
+    /// GET from one of Samsung's public servers, as text
+    async fn public_get(&self, rq: reqwest::RequestBuilder) -> Result<(reqwest::StatusCode, String)> {
+        let r = rq.header("User-Agent", PUBLIC_UA).send().await?;
+        let st = r.status();
+        Ok((st, r.text().await.unwrap_or_default()))
+    }
+
+    /// Retail codes of a model that one support storefront lists
+    async fn search(&self, model: &str, site: &str) -> Result<Vec<String>> {
+        let prefixes = retail_prefixes(model);
+        let laptop = laptop_model(model).is_some_and(|b| b == model);
+        let prefix = model.strip_suffix('1').filter(|_| model.ends_with("U1")).unwrap_or(model);
+        let mut codes: Vec<String> = Vec::new();
+        let keep = |code: &str, codes: &mut Vec<String>| {
+            let ok = if laptop { is_laptop_code(model, code) } else { is_retail_code(&prefixes, code) };
+            if ok && !codes.iter().any(|c| c == code) {
+                codes.push(code.to_string());
+            }
+        };
+        match site {
+            "us" => {
+                let q = [("input", model), ("experienceKey", "samsung-support-answers"), ("v", "20220511"),
+                         ("version", "PRODUCTION"), ("locale", "en"), ("source", "STANDARD")];
+                let (st, body) = self.public_get(self.http.get(US_SUPPORT).query(&q)).await?;
+                if !st.is_success() {
+                    bail!("US support search: {st}");
+                }
+                let j: Value = serde_json::from_str(&body)?;
+                for module in j["response"]["modules"].as_array().into_iter().flatten() {
+                    for result in module["results"].as_array().into_iter().flatten() {
+                        let d = &result["data"];
+                        for list in [&d["c_affiliatedModelSKUs"], &d["c_compatibleModels"]] {
+                            for c in list.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                                keep(c, &mut codes);
+                            }
+                        }
+                        if let Some(c) = d["sku"].as_str() {
+                            keep(c, &mut codes);
+                        }
+                    }
+                }
+            }
+            "sec" => {
+                let form = [("query", model), ("clientCode", "b2c"), ("countryCode", "sec"), ("storeID", "1"), ("clientName", "scom")];
+                let rq = self.http.post(KOREA_SUPPORT).form(&form)
+                    .header("Origin", "https://www.samsung.com")
+                    .header("Referer", "https://www.samsung.com/sec/support/");
+                let (st, body) = self.public_get(rq).await?;
+                if !st.is_success() {
+                    bail!("Korean support search: {st}");
+                }
+                let j: Value = serde_json::from_str(&body)?;
+                let rows = j["response"]["resultData"]["suggestedSupportSearches"]["results"].as_array().cloned().unwrap_or_default();
+                for r in &rows {
+                    if let Some(c) = r["SuppModelCode"].as_str() {
+                        keep(c, &mut codes);
+                    }
+                }
+                // five rows is all it answers: the rest from the sitemap
+                if rows.len() >= 5 || codes.is_empty() {
+                    match self.korea_sitemap().await {
+                        Ok(all) => all.iter().for_each(|c| keep(c, &mut codes)),
+                        Err(e) => log::debug!("Korean sitemap: {e:#}"),
+                    }
+                }
+            }
+            _ => {
+                let mut start = 0usize;
+                let mut seen = std::collections::HashSet::new();
+                for _ in 0..SEARCH_PAGES {
+                    let s = if start == 0 { String::new() } else { start.to_string() };
+                    let q = [("siteCd", site), ("suggestionValue", prefix), ("stage", "front"), ("start", s.as_str())];
+                    let (st, body) = self.public_get(self.http.get(SUPPORT).query(&q)).await?;
+                    if !st.is_success() {
+                        bail!("support search {site}: {st}");
+                    }
+                    let j: Value = serde_json::from_str(&body)?;
+                    let blocks = j["response"]["resultData"]["resultList"].as_array().cloned().unwrap_or_default();
+                    let rows: Vec<&Value> = blocks.iter().flat_map(|b| b["contentList"].as_array().into_iter().flatten()).collect();
+                    let mut new = false;
+                    for row in &rows {
+                        let c = row["modelCode"].as_str().unwrap_or("");
+                        new |= seen.insert(c.to_string());
+                        keep(c, &mut codes);
+                    }
+                    start += rows.len();
+                    let total = blocks.iter().filter_map(|b| b["resultCount"].as_u64().or(b["resultCount"].as_str()?.parse().ok())).max().unwrap_or(0);
+                    if !new || rows.is_empty() || (rows.len() < 100 && start as u64 >= total) {
+                        break;
                     }
                 }
             }
         }
-        Ok(found)
+        Ok(codes)
     }
 
-    /// The model's default product, when no colour variants are known
+    /// Every code in Samsung Korea's support sitemap (4.5 MB, gzip on the wire), kept a day
+    async fn korea_sitemap(&self) -> Result<Vec<String>> {
+        let mut k = self.korea.lock().await;
+        if let Some((at, codes)) = k.as_ref() {
+            if at.elapsed() < SITEMAP_TTL {
+                return Ok(codes.clone());
+            }
+        }
+        let (st, xml) = self.public_get(self.http.get(KOREA_SITEMAP)).await?;
+        if !st.is_success() {
+            bail!("{st}");
+        }
+        let codes = sitemap_codes(&xml);
+        *k = Some((Instant::now(), codes.clone()));
+        Ok(codes)
+    }
+
+    /// The model's retail codes from the first storefront that lists any
+    async fn retail_codes(&self, model: &str) -> Vec<String> {
+        for site in storefronts(model) {
+            match self.search(model, site).await {
+                Ok(codes) if !codes.is_empty() => return codes,
+                Ok(_) => {}
+                Err(e) => log::debug!("support search {model} on {site}: {e:#}"),
+            }
+        }
+        Vec::new()
+    }
+
+    /// The public store's product for a full product code or a bare model, with
+    /// its colour; the 330x330 image's size from a HEAD request (the JSON has none)
+    async fn store_product(&self, code: &str) -> Result<Option<(String, Product)>> {
+        let (st, body) = self.public_get(self.http.get(format!("{STORE}{}.json", code.replace('/', "%2F")))).await?;
+        if st == reqwest::StatusCode::NOT_FOUND || st == reqwest::StatusCode::FORBIDDEN {
+            return Ok(None); // S3 answers a missing key with either
+        }
+        if !st.is_success() {
+            bail!("Samsung's product store answered {st}");
+        }
+        let j: Value = serde_json::from_str(&body)?;
+        let mut images: Vec<(u64, Image)> = j["images"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| {
+                let url = i["url"].as_str()?;
+                let width = i["resolution"].as_str()?.split('x').next()?.parse().ok()?;
+                Some((width, Image { size: 0, download: url.to_string(), public: true }))
+            })
+            .collect();
+        if images.is_empty() {
+            return Ok(None);
+        }
+        images.sort_by_key(|(w, _)| std::cmp::Reverse(*w));
+        let largest = &mut images[0].1;
+        let head = self.http.head(&largest.download).header("User-Agent", PUBLIC_UA).send().await?;
+        if !head.status().is_success() {
+            return Ok(None);
+        }
+        largest.size = head
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse().ok())
+            .unwrap_or(1);
+        let model_code = j["modelCode"].as_str().unwrap_or(code).to_string();
+        let colour = if model_code.starts_with("SM-") { retail_colour(&model_code) } else { None };
+        Ok(Some((
+            colour.unwrap_or_else(|| NO_COLOUR.to_string()),
+            Product {
+                marketing_name: j["marketingName"].as_str().unwrap_or("").to_string(),
+                model_code,
+                images: images.into_iter().map(|(_, i)| i).collect(),
+            },
+        )))
+    }
+
+    /// The model's default product (no colour variants known), through the product API
     async fn default_colour(&self, model: &str) -> Result<Colours> {
         let j = self.post("/pki/v2/products/fetch", json!({"modelNames": [model]})).await?;
         let p = &j["products"][model];
         Ok(parse_product(p).map(|pr| Colours::from([(colour_of(p), pr)])).unwrap_or_default())
     }
 
-    /// The product with this full product code. Galaxy Books, SmartTags, TVs and
-    /// appliances are known only this way, one colour per code.
+    /// The product with this full product code, through the product API. Galaxy
+    /// Books, SmartTags, TVs and appliances are known only this way, one colour per code.
     async fn by_code(&self, code: &str) -> Result<Colours> {
         let j = self.post("/pki/v1/products/fetch", json!({"modelCodes": [code]})).await?;
         let p = j["products"].as_array().and_then(|ps| ps.iter().find(|p| p["modelCode"] == code));
@@ -310,7 +585,7 @@ impl Samsung {
         Ok(out)
     }
 
-    /// The products with these full product codes (100 per request), by colour
+    /// The products with these full product codes (100 per request), by colour, through the product API
     async fn by_codes(&self, codes: &[String]) -> Result<Colours> {
         let mut found = Colours::new();
         for chunk in codes.chunks(100) {
@@ -324,79 +599,108 @@ impl Samsung {
         Ok(found)
     }
 
-    /// Rebuild the colour list without the blocked scan: the default product
-    /// carries a full code (SM-S928B -> SM-S928BZK4EUB), whose two colour letters
-    /// we swap for every code and look up by product code, which Samsung allows.
-    async fn reconstruct(&self, model: &str) -> Result<Colours> {
-        let j = self.post("/pki/v2/products/fetch", json!({"modelNames": [model]})).await?;
-        let p = &j["products"][model];
-        let (Some(code), colour) = (p["modelCode"].as_str(), colour_of(p)) else {
-            return Ok(Colours::new());
-        };
-        // a product without colour variants: just itself
-        if colour.len() != 2 || colour == NO_COLOUR {
-            return Ok(parse_product(p).map(|pr| Colours::from([(colour, pr)])).unwrap_or_default());
+    /// The store's product for the first of a colour's codes it keeps
+    async fn store_colour(&self, colour: &str, candidates: &[String]) -> (String, Option<Product>) {
+        for code in candidates.iter().take(STORE_TRIES) {
+            match self.store_product(code).await {
+                Ok(Some((_, p))) => return (colour.to_string(), Some(p)),
+                Ok(None) => {}
+                Err(e) => log::debug!("store {code}: {e:#}"), // a hiccup: the next code
+            }
         }
-        // where the colour sits in the code, from the model-name prefix onward
-        let start = model.len().saturating_sub(2);
-        let Some(at) = code.get(start..).and_then(|s| s.find(&colour)).map(|rel| start + rel) else {
-            return Ok(Colours::new());
-        };
-        let codes: Vec<String> = (b'A'..=b'Z')
-            .flat_map(|a| (b'A'..=b'Z').map(move |b| (a, b)))
-            .map(|(a, b)| format!("{}{}{}{}", &code[..at], a as char, b as char, &code[at + 2..]))
-            .collect();
-        self.by_codes(&codes).await
+        (colour.to_string(), None)
     }
 
-    /// `saved`: product codes of colours seen before. Since Samsung refuses the
-    /// colour scan, they are the only way to the images of the other colours.
-    async fn lookup(&self, model: &str, saved: &[String]) -> Result<Colours> {
-        // the colour scan refuses names outside SM- (400 "Invalid request body")
-        if model.starts_with("SM-") {
-            // Since 4 December 2026 Samsung refuses the colour scan to device tokens
-            // (403 "allowedScope: scpm.device"). Then rebuild the list from the full
-            // product code instead. The scan is still tried first, so colours return
-            // the moment Samsung allows it again.
-            let c = match self.scan(model).await {
-                Ok(c) => c,
-                Err(e) if format!("{e:#}").contains("403") => {
-                    log::debug!("colour scan {model} refused, reconstructing: {e:#}");
-                    self.reconstruct(model).await.unwrap_or_default()
+    /// One product per colour of these retail codes: each colour from the public
+    /// store (its codes in the likeliest markets first, `exact` before all), and
+    /// the colours the store lacks with one product API request for their codes
+    async fn resolve(&self, codes: &[String], exact: &str) -> Colours {
+        let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for code in codes {
+            if let Some(c) = retail_colour(code) {
+                let g = groups.entry(c).or_default();
+                if !g.contains(code) {
+                    g.push(code.clone());
                 }
-                Err(e) => return Err(e),
-            };
-            if !c.is_empty() {
-                return self.with_saved(model, c, saved).await;
             }
-            let mut c = self.default_colour(model).await?;
-            if c.is_empty() {
-                c = self.by_code(model).await?;
+        }
+        for g in groups.values_mut() {
+            g.sort_by_key(|c| (c != exact, market_rank(c), c.clone()));
+        }
+        // four colours at a time, each one code after another until the store has it
+        let groups_ref = &groups;
+        let entries: Vec<(&String, &Vec<String>)> = groups_ref.iter().collect();
+        let mut tried: Vec<(String, Option<Product>)> = Vec::new();
+        for batch in entries.chunks(4) {
+            tried.extend(futures::future::join_all(batch.iter().map(|(colour, candidates)| self.store_colour(colour, candidates))).await);
+        }
+        let mut found = Colours::new();
+        let mut missing = Vec::new();
+        for (colour, p) in tried {
+            match p {
+                Some(p) => {
+                    found.insert(colour, p);
+                }
+                None => missing.extend(groups[&colour].iter().cloned()),
             }
-            self.with_saved(model, c, saved).await
-        } else {
+        }
+        if !missing.is_empty() {
+            missing.truncate(100);
+            match self.by_codes(&missing).await {
+                Ok(extra) => {
+                    for (colour, p) in extra {
+                        found.entry(colour).or_insert(p);
+                    }
+                }
+                Err(e) => log::warn!("product API for {} codes: {e:#}", missing.len()),
+            }
+        }
+        found
+    }
+
+    /// `saved`: product codes of colours seen before, kept for colours a
+    /// storefront no longer lists.
+    async fn lookup(&self, model: &str, saved: &[String]) -> Result<Colours> {
+        if !model.starts_with("SM-") {
+            // Galaxy Book, SmartTag, TV, appliance: one full product code, one colour
+            if let Some((c, p)) = self.store_product(model).await? {
+                return Ok(Colours::from([(c, p)]));
+            }
+            // a Galaxy Book by its bare model (NP750XQA), or by a code the store
+            // lacks: the model's full codes from the support search, then the store
+            if let Some(base) = laptop_model(model) {
+                for code in self.retail_codes(base).await.iter().filter(|c| c.as_str() != model).take(STORE_TRIES) {
+                    if let Ok(Some((c, p))) = self.store_product(code).await {
+                        return Ok(Colours::from([(c, p)]));
+                    }
+                }
+            }
             let c = self.by_code(model).await?;
             if !c.is_empty() {
                 return Ok(c);
             }
-            self.default_colour(model).await
+            return self.default_colour(model).await;
         }
-    }
-
-    /// Add the images of saved colours not already present, by their product code
-    async fn with_saved(&self, model: &str, mut c: Colours, saved: &[String]) -> Result<Colours> {
-        let more: Vec<String> = saved.iter().filter(|code| !c.values().any(|p| &p.model_code == *code)).cloned().collect();
-        if !more.is_empty() {
-            match self.by_codes(&more).await {
-                Ok(extra) => {
-                    for (colour, p) in extra {
-                        c.entry(colour).or_insert(p);
-                    }
-                }
-                Err(e) => log::warn!("saved colours of {model}: {e:#}"),
-            }
+        // a full product code (SM-S918BZKWXSP) is one colour of its model (SM-S918B)
+        let base = colour_in_code(model).map_or(model, |_| &model[..model.len() - 6]);
+        let mut codes = self.retail_codes(base).await;
+        if base != model {
+            codes.push(model.to_string());
         }
-        Ok(c)
+        codes.extend(saved.iter().filter(|s| !codes.contains(s)).cloned().collect::<Vec<_>>());
+        let found = self.resolve(&codes, model).await;
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        // no retail code anywhere yet (an unreleased model): its default product
+        if let Some((c, p)) = self.store_product(base).await? {
+            return Ok(Colours::from([(c, p)]));
+        }
+        let c = self.default_colour(base).await?;
+        if !c.is_empty() || base == model {
+            return Ok(c);
+        }
+        self.by_code(model).await
     }
 
     /// Colours of a model; `fresh` skips the cache (the watcher); `saved` as for lookup
@@ -417,13 +721,81 @@ impl Samsung {
         Ok(c)
     }
 
-    /// An image file (PNG); the download URLs need the token too
+    /// An image file (PNG): from the public store, or from the product API with the token
     pub async fn download(&self, image: &Image) -> Result<Vec<u8>> {
-        let r = self.request(&image.download, None).await?;
+        let r = if image.public {
+            if !image.download.starts_with("https://resources.samsungosp.com/") {
+                bail!("Samsung's product store pointed somewhere else");
+            }
+            self.http.get(&image.download).header("User-Agent", PUBLIC_UA).send().await?
+        } else {
+            self.request(&image.download, None).await?
+        };
         if !r.status().is_success() {
             let st = r.status();
             bail!("image download failed ({st}: {})", why(&r.text().await.unwrap_or_default()));
         }
         Ok(r.bytes().await?.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retail_codes() {
+        let p = retail_prefixes("SM-T970");
+        assert!(is_retail_code(&p, "SM-T970NDBAEUB"));
+        assert!(is_retail_code(&p, "SM-T970ZKAEUB1") == false);
+        assert!(is_retail_code(&retail_prefixes("SM-S928U1"), "SM-S928UZKAXAA"));
+        assert!(!is_retail_code(&retail_prefixes("SM-S928B"), "SM-S928BZKGEUBX"));
+        assert_eq!(retail_colour("SM-S928BZKGEUB").as_deref(), Some("ZK"));
+        assert_eq!(retail_colour("SM-T970NDBAEUB").as_deref(), Some("DB"));
+        assert_eq!(retail_colour("SM-S928BZT4EUB").as_deref(), Some("ZT"));
+        let xml = "<loc>https://www.samsung.com/sec/support/model/SM-S928NZKEKOO/</loc><loc>https://www.samsung.com/sec/support/model.sm-s928nlbekoo</loc>";
+        assert_eq!(sitemap_codes(xml), ["SM-S928NLBEKOO", "SM-S928NZKEKOO"]);
+    }
+
+    #[test]
+    fn laptops() {
+        assert_eq!(laptop_model("NP750XQA"), Some("NP750XQA"));
+        assert_eq!(laptop_model("NP750XFG-KA1US"), Some("NP750XFG"));
+        assert_eq!(laptop_model("EI-T5600BBEGEU"), None);
+        assert_eq!(laptop_model("RF23A9771SR/AA"), None);
+        assert_eq!(laptop_model("QE55Q80CATXXU"), None);
+        assert!(is_laptop_code("NP750XQA", "NP750XQA-KB1UK"));
+        assert!(!is_laptop_code("NP750XQA", "NP750XQAKB1UK"));
+    }
+
+    #[test]
+    fn storefront_choice() {
+        assert_eq!(storefronts("SM-S9280"), &["cn", "hk"]);
+        assert_eq!(storefronts("SM-S928N"), &["sec"]);
+        assert_eq!(storefronts("SM-S928U1"), &["us"]);
+        assert_eq!(storefronts("SM-T970"), &["uk", "de", "in"]);
+        assert_eq!(storefronts("SM-R930"), &["uk", "de", "in"]);
+    }
+
+    /// Asks Samsung: cargo test -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live() {
+        let s = Samsung::new();
+        for m in ["SM-S928B", "SM-T970", "SM-S928N", "SM-S9280", "SM-S928U1", "SM-R930", "SM-S918BZKWXSP", "EI-T5600BBEGEU", "RF23A9771SR/AA", "NP750XQA", "NP960XFG", "NP750XFG-KA1US", "NP960XGK-KG1US", "SM-S958B"] {
+            let t = std::time::Instant::now();
+            let c = match s.lookup(m, &[]).await {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("{m} {:?} {e:#}", t.elapsed());
+                    continue;
+                }
+            };
+            let list: Vec<String> = c.iter().map(|(k, p)| format!("{k}:{}:{}:{}", p.model_code, p.largest().map_or(0, |i| i.size), if p.largest().is_some_and(|i| i.public) { "store" } else { "api" })).collect();
+            println!("{m} {:?} {list:?}", t.elapsed());
+        }
+        let c = s.lookup("SM-T970", &[]).await.unwrap();
+        let png = s.download(c.values().next().unwrap().largest().unwrap()).await.unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
     }
 }
