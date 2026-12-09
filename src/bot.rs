@@ -533,6 +533,8 @@ impl Bot {
     /// An inline result was sent: replace its 330x330 with the full-resolution image
     /// (needs inline feedback on in @BotFather)
     async fn on_chosen(&self, r: &Value) -> Result<()> {
+        log::info!("inline result sent: {} (message id: {})", r["result_id"].as_str().unwrap_or("?"),
+                   if r["inline_message_id"].is_string() { "yes" } else { "no, so it can't be edited" });
         let Some(message) = r["inline_message_id"].as_str() else {
             return Ok(());
         };
