@@ -5,7 +5,12 @@
 //! 2. Each colour's images come from the public product store Samsung Account
 //!    uses (resources.samsungosp.com, static files on CloudFront): no account,
 //!    no token, one small JSON per colour.
-//! 3. Only what the store lacks (unreleased models, placeholders) goes to the
+//! 3. Full resolution (1920x1280, transparent): each colour's support page on
+//!    samsung.com shows the shop's gallery image of that product code, which
+//!    Samsung's image server hands out at its original size. Looked up only when
+//!    an image is sent; the 330x330 store image stays the fallback and what the
+//!    watcher compares.
+//! 4. Only what the store lacks (unreleased models, placeholders) goes to the
 //!    product API Samsung's Settings app uses through SCPMAgent
 //!    (com.samsung.android.scpm), with a made-up device's token, and then as
 //!    one batched request for real codes.
@@ -49,6 +54,13 @@ const KOREA_SITEMAP: &str = "https://www.samsung.com/sec/support/sitemap.xml";
 const SITEMAP_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Pages of support search results read per storefront at most
 const SEARCH_PAGES: usize = 5;
+/// Samsung's image server (Scene7): the shop's gallery images, any size up to the original
+const IMAGES: &str = "https://images.samsung.com/is/image/samsung/";
+/// Support pages read per colour at most to find its full-resolution image
+const HD_TRIES: usize = 6;
+const HD_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Browser-like: samsung.com serves its support pages to browsers
+const PAGE_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
 /// Colour key of a product without colour variants (Galaxy Book, SmartTag, TV, ...)
 pub const NO_COLOUR: &str = "00";
@@ -68,6 +80,8 @@ pub struct Product {
     pub model_code: String,
     pub marketing_name: String,
     pub images: Vec<Image>,
+    /// Every retail code of this colour (for its full-resolution image)
+    pub codes: Vec<String>,
 }
 
 impl Product {
@@ -92,6 +106,8 @@ pub struct Samsung {
     cache: Mutex<HashMap<String, (Instant, Colours)>>,
     /// Retail codes in Samsung Korea's support sitemap, read at most once a day
     korea: Mutex<Option<(Instant, Vec<String>)>>,
+    /// Full-resolution image per colour (its model code), None = there is none
+    hd: Mutex<HashMap<String, (Instant, Option<String>)>>,
 }
 
 fn ua(lib: &str, ver: &str) -> String {
@@ -139,6 +155,7 @@ fn parse_product(v: &Value) -> Option<Product> {
         model_code: v["modelCode"].as_str().unwrap_or("").to_string(),
         marketing_name: v["marketingName"].as_str().unwrap_or("").to_string(),
         images,
+        codes: Vec::new(),
     })
 }
 
@@ -272,6 +289,46 @@ fn sitemap_codes(xml: &str) -> Vec<String> {
     out
 }
 
+/// Countries whose samsung.com shop sells a market's products (the last three letters of a retail code)
+fn shop_sites(code: &str) -> &'static [&'static str] {
+    match code.get(code.len().saturating_sub(3)..).unwrap_or("") {
+        "EUB" => &["uk", "de"],
+        "EUE" | "EUX" | "DBT" => &["de"],
+        "XEU" => &["uk"],
+        "XEF" => &["fr"],
+        "ITV" => &["it"],
+        "PHE" => &["es"],
+        "XEO" => &["pl"],
+        "INS" => &["in"],
+        "XSA" => &["au"],
+        "XNZ" => &["nz"],
+        "XID" => &["id"],
+        "XXV" => &["vn"],
+        "XTC" => &["ph"],
+        "XME" => &["ae"],
+        "TGY" => &["hk"],
+        "ZTO" => &["br"],
+        _ => &[],
+    }
+}
+
+/// The gallery image of this product code on a support page
+/// (//images.samsung.com/is/image/samsung/p6pim/uk/2401/gallery/uk-...-sm-s928bzkgeub-539463970)
+fn gallery_image(html: &str, code: &str) -> Option<String> {
+    let needle = "//images.samsung.com/is/image/samsung/p6pim/";
+    let code = code.to_ascii_lowercase();
+    let mut rest = html;
+    while let Some(at) = rest.find(needle) {
+        rest = &rest[at + needle.len()..];
+        let end = rest.find(|c: char| matches!(c, '"' | '\'' | '?' | '$' | ' ' | ')' | '\\') || c.is_whitespace()).unwrap_or(rest.len());
+        let path = &rest[..end];
+        if path.contains(&code) && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-_.".contains(&b)) {
+            return Some(format!("{IMAGES}p6pim/{path}?fmt=png-alpha"));
+        }
+    }
+    None
+}
+
 fn market_rank(code: &str) -> usize {
     MARKETS.iter().position(|m| code.ends_with(m)).unwrap_or(MARKETS.len())
 }
@@ -283,6 +340,7 @@ impl Samsung {
             session: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
             korea: Mutex::new(None),
+            hd: Mutex::new(HashMap::new()),
         }
     }
 
@@ -552,6 +610,7 @@ impl Samsung {
                 marketing_name: j["marketingName"].as_str().unwrap_or("").to_string(),
                 model_code,
                 images: images.into_iter().map(|(_, i)| i).collect(),
+                codes: Vec::new(),
             },
         )))
     }
@@ -638,7 +697,8 @@ impl Samsung {
         let mut missing = Vec::new();
         for (colour, p) in tried {
             match p {
-                Some(p) => {
+                Some(mut p) => {
+                    p.codes = groups[&colour].clone();
                     found.insert(colour, p);
                 }
                 None => missing.extend(groups[&colour].iter().cloned()),
@@ -648,7 +708,8 @@ impl Samsung {
             missing.truncate(100);
             match self.by_codes(&missing).await {
                 Ok(extra) => {
-                    for (colour, p) in extra {
+                    for (colour, mut p) in extra {
+                        p.codes = groups.get(&colour).cloned().unwrap_or_default();
                         found.entry(colour).or_insert(p);
                     }
                 }
@@ -721,6 +782,92 @@ impl Samsung {
         Ok(c)
     }
 
+    /// The colour's full-resolution image (1920x1280 PNG) from the shop gallery its
+    /// support page shows: its codes in the likeliest markets first, a few pages at most
+    pub async fn hd_url(&self, p: &Product) -> Option<String> {
+        if !p.model_code.starts_with("SM-") {
+            return None;
+        }
+        if let Some((at, url)) = self.hd.lock().await.get(&p.model_code) {
+            if at.elapsed() < HD_TTL {
+                return url.clone();
+            }
+        }
+        let mut codes: Vec<&String> = p.codes.iter().chain(std::iter::once(&p.model_code)).collect();
+        codes.sort_by_key(|c| (c.as_str() != p.model_code, market_rank(c), c.as_str()));
+        codes.dedup();
+        let pages: Vec<(&String, &str)> = codes.iter().flat_map(|c| shop_sites(c).iter().map(move |s| (*c, *s))).take(HD_TRIES).collect();
+        let mut found = None;
+        let mut failed = false;
+        for (code, site) in pages {
+            let url = format!("https://www.samsung.com/{site}/support/model/{code}/");
+            match self.http.get(&url).header("User-Agent", PAGE_UA).send().await {
+                Ok(r) if r.status().is_success() => {
+                    if let Some(img) = gallery_image(&r.text().await.unwrap_or_default(), code) {
+                        found = Some(img);
+                        break;
+                    }
+                }
+                Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {}
+                Ok(r) => {
+                    log::debug!("support page {code} on {site}: {}", r.status());
+                    failed = true;
+                }
+                Err(e) => {
+                    log::debug!("support page {code} on {site}: {e:#}");
+                    failed = true;
+                }
+            }
+        }
+        // a hiccup is asked again next time; "there is none" is kept a day
+        if found.is_some() || !failed {
+            let mut hd = self.hd.lock().await;
+            if hd.len() > 2000 {
+                hd.clear();
+            }
+            hd.insert(p.model_code.clone(), (Instant::now(), found.clone()));
+        }
+        found
+    }
+
+    /// The best image of a colour: (PNG, key naming it). Full resolution where
+    /// Samsung's shop has it, else the store's (or product API's) largest.
+    pub async fn best_png(&self, p: &Product) -> Result<Option<(Vec<u8>, String)>> {
+        if let Some(url) = self.hd_url(p).await {
+            match self.download_hd(&url).await {
+                Ok(png) => return Ok(Some((png, url))),
+                Err(e) => log::warn!("full-resolution image {}: {e:#}", p.model_code),
+            }
+        }
+        match p.largest() {
+            Some(img) => Ok(Some((self.download(img).await?, format!("{}|{}", img.download, img.size)))),
+            None => Ok(None),
+        }
+    }
+
+    /// The key best_png would name the image with, without downloading it
+    pub async fn best_key(&self, p: &Product) -> Option<String> {
+        match self.hd_url(p).await {
+            Some(url) => Some(url),
+            None => p.largest().map(|img| format!("{}|{}", img.download, img.size)),
+        }
+    }
+
+    async fn download_hd(&self, url: &str) -> Result<Vec<u8>> {
+        if !url.starts_with(IMAGES) {
+            bail!("not Samsung's image server");
+        }
+        let r = self.http.get(url).header("User-Agent", PAGE_UA).send().await?;
+        if !r.status().is_success() {
+            bail!("{}", r.status());
+        }
+        let b = r.bytes().await?.to_vec();
+        if !b.starts_with(b"\x89PNG") {
+            bail!("not a PNG");
+        }
+        Ok(b)
+    }
+
     /// An image file (PNG): from the public store, or from the product API with the token
     pub async fn download(&self, image: &Image) -> Result<Vec<u8>> {
         let r = if image.public {
@@ -769,6 +916,16 @@ mod tests {
     }
 
     #[test]
+    fn gallery() {
+        let html = r#"<img src="//images.samsung.com/is/image/samsung/p6pim/uk/2401/gallery/uk-galaxy-s24-ultra-491396-sm-s928bzkgeub-539463970?$330_330_JPG$">"#;
+        assert_eq!(gallery_image(html, "SM-S928BZKGEUB").as_deref(),
+                   Some("https://images.samsung.com/is/image/samsung/p6pim/uk/2401/gallery/uk-galaxy-s24-ultra-491396-sm-s928bzkgeub-539463970?fmt=png-alpha"));
+        assert_eq!(gallery_image(html, "SM-S928BZTGEUB"), None);
+        assert_eq!(shop_sites("SM-S928BZKGEUB"), &["uk", "de"]);
+        assert!(shop_sites("SM-S928UZKAXAA").is_empty());
+    }
+
+    #[test]
     fn storefront_choice() {
         assert_eq!(storefronts("SM-S9280"), &["cn", "hk"]);
         assert_eq!(storefronts("SM-S928N"), &["sec"]);
@@ -793,6 +950,12 @@ mod tests {
             };
             let list: Vec<String> = c.iter().map(|(k, p)| format!("{k}:{}:{}:{}", p.model_code, p.largest().map_or(0, |i| i.size), if p.largest().is_some_and(|i| i.public) { "store" } else { "api" })).collect();
             println!("{m} {:?} {list:?}", t.elapsed());
+        }
+        for m in ["SM-S938B", "SM-A566B", "SM-T970", "SM-R960"] {
+            let c = s.lookup(m, &[]).await.unwrap();
+            for (k, p) in &c {
+                println!("{m} {k} hd: {:?}", s.hd_url(p).await);
+            }
         }
         let c = s.lookup("SM-T970", &[]).await.unwrap();
         let png = s.download(c.values().next().unwrap().largest().unwrap()).await.unwrap();

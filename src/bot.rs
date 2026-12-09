@@ -334,9 +334,10 @@ impl Bot {
                 self.tg.answer_callback(id, Some("Sending the PNG…")).await?;
                 let colours = self.colours(model, false).await?;
                 let colour = colour.unwrap_or(NO_COLOUR);
-                if let Some(img) = colours.get(colour).and_then(|p| p.largest()) {
-                    let png = png_with_credit(self.samsung.download(img).await?);
-                    self.tg.send_document(chat, png, &file_name(model, colour), CREDIT.trim_start()).await?;
+                if let Some(p) = colours.get(colour) {
+                    if let Some((png, _)) = self.samsung.best_png(p).await? {
+                        self.tg.send_document(chat, png_with_credit(png), &file_name(model, colour), CREDIT.trim_start()).await?;
+                    }
                 }
                 Ok(())
             }
@@ -403,8 +404,8 @@ impl Bot {
         let (colours_ref, model_ref) = (&colours, &model);
         let photos = futures::future::join_all(picked.iter().take(50).map(|c| async move {
             let product = &colours_ref[c.as_str()];
-            let img = product.largest()?;
-            match self.inline_photo(model_ref, c, img).await {
+            product.largest()?;
+            match self.inline_photo(model_ref, c, product).await {
                 Ok(f) => Some((c.to_string(), product, f)),
                 Err(e) => {
                     log::warn!("inline photo {model_ref} {c}: {e:#}");
@@ -461,14 +462,15 @@ impl Bot {
         Ok(None)
     }
 
-    /// The file_id of an image, uploading it once
-    async fn inline_photo(&self, model: &str, colour: &str, img: &crate::samsung::Image) -> Result<String> {
-        let key = format!("{}|{}", img.download, img.size);
-        if let Some(f) = self.db.inline_photo(&key)? {
-            return Ok(f);
+    /// The file_id of a colour's best image, uploading it once
+    async fn inline_photo(&self, model: &str, colour: &str, product: &crate::samsung::Product) -> Result<String> {
+        if let Some(key) = self.samsung.best_key(product).await {
+            if let Some(f) = self.db.inline_photo(&key)? {
+                return Ok(f);
+            }
         }
         let chat = self.cfg.inline_cache.or(self.cfg.admins.first().copied()).context("no INLINE_CACHE_CHAT or admin to upload to")?;
-        let png = self.samsung.download(img).await?;
+        let (png, key) = self.samsung.best_png(product).await?.context("no image")?;
         let f = self.tg.photo_file_id(chat, png, &file_name(model, colour)).await?;
         self.db.set_inline_photo(&key, &f)?;
         Ok(f)
@@ -522,10 +524,9 @@ impl Bot {
         let wanted = colour.map(str::to_string).or_else(|| colour_in_code(model));
         let (colour, missing) = pick(&colours, wanted.as_deref());
         let product = &colours[&colour];
-        let Some(img) = product.largest() else {
+        let Some((png, _)) = self.samsung.best_png(product).await? else {
             return self.tg.send_message(chat, &format!("Samsung has no images for <code>{}</code>.", esc(model)), None).await;
         };
-        let png = self.samsung.download(img).await?;
 
         let sizes: Vec<u64> = colours.values().filter_map(|p| p.largest().map(|i| i.size)).collect();
         let generic = looks_generic(&sizes);
@@ -696,8 +697,8 @@ impl Bot {
         let mut photos = Vec::new();
         let mut lines = Vec::new();
         for (colour, p) in colours {
-            if let Some(img) = p.largest() {
-                photos.push((self.samsung.download(img).await?, file_name(&p.model_code, colour)));
+            if let Some((png, _)) = self.samsung.best_png(p).await? {
+                photos.push((png, file_name(&p.model_code, colour)));
                 lines.push(if colour == NO_COLOUR {
                     format!("<code>{}</code>", esc(&p.model_code))
                 } else {
