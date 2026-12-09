@@ -9,6 +9,10 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Inline answers don't wait for uploads: photos uploaded before come back in
+/// milliseconds, the rest keep uploading (no limit) and show when asked again
+const INLINE_READY: Duration = Duration::from_millis(1500);
+
 pub struct Config {
     pub admins: Vec<i64>,
     pub public: bool,
@@ -28,6 +32,8 @@ pub struct Bot {
     pub cfg: Config,
     /// The newest inline query per user: older ones, typed over, are dropped
     pub inline_latest: std::sync::Mutex<std::collections::HashMap<i64, String>>,
+    /// Inline photos being uploaded ("model|colour"), so a repeated query doesn't upload them twice
+    pub inline_busy: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 const HELP: &str = "<b>Samsung Device Image</b>\n\
@@ -174,7 +180,12 @@ impl Bot {
             "image" | "i" => {
                 let model = model_arg();
                 let colour = args.split_whitespace().nth(1).map(str::to_uppercase);
-                self.show(chat, &model, colour.as_deref(), None).await
+                let wait = if valid_model(&model) { self.please_wait(chat, "getting the images from Samsung").await } else { None };
+                let r = self.show(chat, &model, colour.as_deref(), None).await;
+                if let Some(w) = wait {
+                    let _ = self.tg.delete_message(chat, w).await;
+                }
+                r
             }
             "watch" | "w" => self.watch(chat, &model_arg()).await,
             "unwatch" | "u" => {
@@ -326,12 +337,18 @@ impl Bot {
         match kind {
             // another colour: replace the photo
             "c" => {
-                self.tg.answer_callback(id, None).await?;
+                let text = match colour {
+                    Some(c) if c != NO_COLOUR => format!("⏳ Please wait, loading colour {c}…"),
+                    _ => "⏳ Please wait…".to_string(),
+                };
+                self.tg.answer_callback(id, Some(&text)).await?;
+                let _ = self.tg.chat_action(chat, "upload_photo").await;
                 self.show(chat, model, colour, Some(message)).await
             }
             // the PNG as a file
             "f" => {
-                self.tg.answer_callback(id, Some("Sending the PNG…")).await?;
+                self.tg.answer_callback(id, Some("⏳ Please wait, sending the PNG…")).await?;
+                let _ = self.tg.chat_action(chat, "upload_document").await;
                 let colours = self.colours(model, false).await?;
                 let colour = colour.unwrap_or(NO_COLOUR);
                 if let Some(p) = colours.get(colour) {
@@ -350,7 +367,7 @@ impl Bot {
     }
 
     /// @bot SM-S958B [ZK], @bot Galaxy S27 Ultra [ZK]: a photo per colour (or the one asked for)
-    async fn on_inline(&self, q: &Value) -> Result<()> {
+    async fn on_inline(self: &Arc<Self>, q: &Value) -> Result<()> {
         let id = q["id"].as_str().context("no inline query id")?;
         let user = q["from"]["id"].as_i64().unwrap_or(0);
         let text = q["query"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
@@ -401,23 +418,46 @@ impl Bot {
             }
         };
 
-        let (colours_ref, model_ref) = (&colours, &model);
-        let photos = futures::future::join_all(picked.iter().take(50).map(|c| async move {
-            let product = &colours_ref[c.as_str()];
-            product.largest()?;
-            match self.inline_photo(model_ref, c, product).await {
-                Ok(f) => Some((c.to_string(), product, f)),
-                Err(e) => {
-                    log::warn!("inline photo {model_ref} {c}: {e:#}");
-                    None
-                }
+        // each photo uploads in its own task: what isn't ready at once keeps going
+        // until done, so asking again a moment later finds it
+        let mut tasks = Vec::new();
+        let mut pending = 0;
+        for c in picked.iter().take(50) {
+            let product = colours[c.as_str()].clone();
+            if product.largest().is_none() {
+                continue;
             }
-        }))
-        .await;
+            let busy = format!("{model}|{c}");
+            if !self.inline_busy.lock().unwrap_or_else(|e| e.into_inner()).insert(busy.clone()) {
+                pending += 1; // already uploading for an earlier query
+                continue;
+            }
+            let (me, model, c) = (Arc::clone(self), model.clone(), c.to_string());
+            tasks.push(tokio::spawn(async move {
+                let r = me.inline_photo(&model, &c, &product).await;
+                me.inline_busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&busy);
+                match r {
+                    Ok(f) => Some((c, product, f)),
+                    Err(e) => {
+                        log::warn!("inline photo {model} {c}: {e:#}");
+                        None
+                    }
+                }
+            }));
+        }
+        let deadline = tokio::time::Instant::now() + INLINE_READY;
+        let mut photos = Vec::new();
+        for t in tasks {
+            match tokio::time::timeout_at(deadline, t).await {
+                Ok(Ok(Some(p))) => photos.push(p),
+                Ok(_) => {}
+                Err(_) => pending += 1,
+            }
+        }
         let results: Vec<Value> = photos
-            .into_iter()
-            .flatten()
+            .iter()
             .map(|(c, p, file_id)| {
+                let c = c.as_str();
                 let mut caption = format!("<b>{}</b>\n<code>{}</code>", esc(&p.marketing_name), esc(&p.model_code));
                 if c != NO_COLOUR {
                     caption += &format!(" · colour {c}");
@@ -433,6 +473,15 @@ impl Bot {
                 })
             })
             .collect();
+        if pending > 0 {
+            let text = if results.is_empty() {
+                "⏳ Please wait, loading the images… type again in a moment".to_string()
+            } else {
+                format!("⏳ Please wait, {pending} more colour(s) loading… type again in a moment")
+            };
+            log::info!("inline {model}: {} results, {pending} still loading", results.len());
+            return self.tg.answer_inline_for(id, results, hint(&text), 0).await;
+        }
         let button = match wanted {
             Some(w) if !colours.contains_key(&w) => hint(&format!("No colour {w}; has {}", colours_line(&colours.keys().collect::<Vec<_>>()))),
             _ => None,
@@ -460,6 +509,12 @@ impl Bot {
             }
         }
         Ok(None)
+    }
+
+    /// "⏳ Please wait, …" while an image is fetched; its id, to delete it after
+    async fn please_wait(&self, chat: i64, what: &str) -> Option<i64> {
+        let _ = self.tg.chat_action(chat, "upload_photo").await;
+        self.tg.send_message_id(chat, &format!("⏳ Please wait, {what}…")).await.ok()
     }
 
     /// The file_id of a colour's best image, uploading it once

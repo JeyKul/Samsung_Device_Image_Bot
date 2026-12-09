@@ -53,6 +53,7 @@ async fn main() -> Result<()> {
         db: db::Db::open(&db_path).with_context(|| format!("opening {db_path}"))?,
         cfg: Config { admins, public, check_every: Duration::from_secs(hours * 3600), channel, discover, inline_cache },
         inline_latest: Default::default(),
+        inline_busy: Default::default(),
     });
 
     let me = bot.tg.call("getMe", json!({})).await.context("Telegram rejected the token")?;

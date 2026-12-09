@@ -155,8 +155,28 @@ impl Telegram {
             .ok_or_else(|| anyhow::anyhow!("sendPhoto: no file_id"))
     }
 
+    /// A message's id, to delete it later ("please wait")
+    pub async fn send_message_id(&self, chat: i64, text: &str) -> Result<i64> {
+        let r = self.call("sendMessage", json!({"chat_id": chat, "text": text, "parse_mode": "HTML"})).await?;
+        r["message_id"].as_i64().ok_or_else(|| anyhow::anyhow!("sendMessage: no message_id"))
+    }
+
+    pub async fn delete_message(&self, chat: i64, message: i64) -> Result<()> {
+        self.call("deleteMessage", json!({"chat_id": chat, "message_id": message})).await.map(|_| ())
+    }
+
+    /// "sending photo…" at the top of the chat, for five seconds or until a message arrives
+    pub async fn chat_action(&self, chat: i64, action: &str) -> Result<()> {
+        self.call("sendChatAction", json!({"chat_id": chat, "action": action})).await.map(|_| ())
+    }
+
     pub async fn answer_inline(&self, id: &str, results: Vec<Value>, button: Option<Value>) -> Result<()> {
-        let mut body = json!({"inline_query_id": id, "results": results, "cache_time": 300});
+        self.answer_inline_for(id, results, button, 300).await
+    }
+
+    /// cache_time 0: Telegram asks again (results still loading)
+    pub async fn answer_inline_for(&self, id: &str, results: Vec<Value>, button: Option<Value>, cache_time: u32) -> Result<()> {
+        let mut body = json!({"inline_query_id": id, "results": results, "cache_time": cache_time});
         if let Some(b) = button {
             body["button"] = b;
         }
