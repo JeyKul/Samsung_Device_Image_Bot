@@ -5,7 +5,8 @@ apps show (Settings → About phone, Galaxy Wearable, SmartThings), straight
 from Samsung's servers. It also watches models and finds new devices:
 
 - **/image** a model number and get its image, with a button per colour and
-  the original PNG as a file.
+  the original PNG as a file: 1920×1280 from Samsung's shop gallery where
+  there is one, else the 330×330 from Samsung's product store.
 - **/watch** a model that only has Samsung's placeholder image so far (for
   example an unreleased phone): the bot checks it once a day and messages the
   chat when its images change.
@@ -122,7 +123,8 @@ Without systemd: `cargo run --release`.
 
 ## How the watcher works
 
-For each watched model it downloads every colour's 330×330 image and keeps a
+For each watched model it downloads every colour's 330×330 store image (not
+the full-resolution one, which is only looked up when an image is sent) and keeps a
 SHA-256 of each. A change in any of them, or a colour that appears or
 disappears, is reported to every chat that watches the model. Samsung's
 placeholder for devices without pictures is one small grey phone shared by
