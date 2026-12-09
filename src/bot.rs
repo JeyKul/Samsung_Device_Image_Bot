@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Where every colour is in full size, as a PNG
+const SITE: &str = "https://samsungdeviceimage.vercel.app/";
+
 /// Inline answers don't wait for uploads: photos uploaded before come back in
 /// milliseconds, the rest keep uploading (no limit) and show when asked again
 const INLINE_READY: Duration = Duration::from_millis(1500);
@@ -130,6 +133,8 @@ impl Bot {
             self.on_callback(q).await
         } else if let Some(q) = u.get("inline_query") {
             self.on_inline(q).await
+        } else if let Some(r) = u.get("chosen_inline_result") {
+            self.on_chosen(r).await
         } else {
             Ok(())
         }
@@ -434,7 +439,7 @@ impl Bot {
             }
             let (me, model, c) = (Arc::clone(self), model.clone(), c.to_string());
             tasks.push(tokio::spawn(async move {
-                let r = me.inline_photo(&model, &c, &product).await;
+                let r = me.inline_photo(&model, &c, &product, false).await;
                 me.inline_busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&busy);
                 match r {
                     Ok(f) => Some((c, product, f)),
@@ -458,18 +463,13 @@ impl Bot {
             .iter()
             .map(|(c, p, file_id)| {
                 let c = c.as_str();
-                let mut caption = format!("<b>{}</b>\n<code>{}</code>", esc(&p.marketing_name), esc(&p.model_code));
-                if c != NO_COLOUR {
-                    caption += &format!(" · colour {c}");
-                }
-                if generic {
-                    caption += "\n⚠️ Samsung only has a placeholder image so far.";
-                }
-                caption += CREDIT;
+                // the 330x330 for speed; once sent, on_chosen swaps in full resolution
+                // (the button is what makes Telegram report the message)
                 json!({
                     "type": "photo", "id": format!("{model}:{c}").chars().take(64).collect::<String>(),
                     "photo_file_id": file_id, "title": format!("{} {c}", p.marketing_name),
-                    "caption": caption, "parse_mode": "HTML",
+                    "caption": inline_caption(p, c, generic), "parse_mode": "HTML",
+                    "reply_markup": site_button(&model, c, "⏳ Loading full resolution…"),
                 })
             })
             .collect();
@@ -511,21 +511,56 @@ impl Bot {
         Ok(None)
     }
 
+    /// An inline result was sent: replace its 330x330 with the full-resolution image
+    /// (needs inline feedback on in @BotFather)
+    async fn on_chosen(&self, r: &Value) -> Result<()> {
+        let Some(message) = r["inline_message_id"].as_str() else {
+            return Ok(());
+        };
+        let id = r["result_id"].as_str().unwrap_or("");
+        let (model, colour) = id.rsplit_once(':').context("result id")?;
+        let done = site_button(model, colour, "🖼 Full size PNG");
+        let colours = self.colours(model, false).await?;
+        let Some(product) = colours.get(colour) else {
+            return self.tg.edit_inline_markup(message, done).await;
+        };
+        if self.samsung.hd_url(product).await.is_none() {
+            return self.tg.edit_inline_markup(message, done).await; // the 330x330 is all there is
+        }
+        let sizes: Vec<u64> = colours.values().filter_map(|p| p.largest().map(|i| i.size)).collect();
+        let caption = inline_caption(product, colour, looks_generic(&sizes));
+        match self.inline_photo(model, colour, product, true).await {
+            Ok(file_id) => self.tg.edit_inline_photo(message, &file_id, &caption, done).await,
+            Err(e) => {
+                log::warn!("full resolution for inline {model} {colour}: {e:#}");
+                self.tg.edit_inline_markup(message, done).await
+            }
+        }
+    }
+
     /// "⏳ Please wait, …" while an image is fetched; its id, to delete it after
     async fn please_wait(&self, chat: i64, what: &str) -> Option<i64> {
         let _ = self.tg.chat_action(chat, "upload_photo").await;
         self.tg.send_message_id(chat, &format!("⏳ Please wait, {what}…")).await.ok()
     }
 
-    /// The file_id of a colour's best image, uploading it once
-    async fn inline_photo(&self, model: &str, colour: &str, product: &crate::samsung::Product) -> Result<String> {
-        if let Some(key) = self.samsung.best_key(product).await {
-            if let Some(f) = self.db.inline_photo(&key)? {
+    /// The file_id of a colour's image, uploading it once: the best one (full
+    /// resolution where there is one), or the 330x330 (quick, for inline results)
+    async fn inline_photo(&self, model: &str, colour: &str, product: &crate::samsung::Product, best: bool) -> Result<String> {
+        let small = |img: &crate::samsung::Image| format!("{}|{}", img.download, img.size);
+        let key = if best { self.samsung.best_key(product).await } else { product.largest().map(small) };
+        if let Some(key) = &key {
+            if let Some(f) = self.db.inline_photo(key)? {
                 return Ok(f);
             }
         }
         let chat = self.cfg.inline_cache.or(self.cfg.admins.first().copied()).context("no INLINE_CACHE_CHAT or admin to upload to")?;
-        let (png, key) = self.samsung.best_png(product).await?.context("no image")?;
+        let (png, key) = if best {
+            self.samsung.best_png(product).await?.context("no image")?
+        } else {
+            let img = product.largest().context("no image")?;
+            (self.samsung.download(img).await?, small(img))
+        };
         let f = self.tg.photo_file_id(chat, png, &file_name(model, colour)).await?;
         self.db.set_inline_photo(&key, &f)?;
         Ok(f)
@@ -859,6 +894,27 @@ impl Bot {
             }
         }
     }
+}
+
+/// Caption of an inline photo
+fn inline_caption(p: &crate::samsung::Product, colour: &str, generic: bool) -> String {
+    let mut caption = format!("<b>{}</b>\n<code>{}</code>", esc(&p.marketing_name), esc(&p.model_code));
+    if colour != NO_COLOUR {
+        caption += &format!(" · colour {colour}");
+    }
+    if generic {
+        caption += "\n⚠️ Samsung only has a placeholder image so far.";
+    }
+    caption + CREDIT
+}
+
+/// One button to the colour's page on the website
+fn site_button(model: &str, colour: &str, label: &str) -> Value {
+    let mut url = format!("{SITE}?model={}", model.replace('/', "%2F"));
+    if colour != NO_COLOUR {
+        url += &format!("&color={colour}");
+    }
+    json!({"inline_keyboard": [[{"text": label, "url": url}]]})
 }
 
 fn file_name(model: &str, colour: &str) -> String {

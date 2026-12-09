@@ -43,7 +43,7 @@ impl Telegram {
 
     pub async fn get_updates(&self, offset: i64) -> Result<Vec<Value>> {
         let r = self
-            .call("getUpdates", json!({"offset": offset, "timeout": 50, "allowed_updates": ["message", "channel_post", "callback_query", "inline_query"]}))
+            .call("getUpdates", json!({"offset": offset, "timeout": 50, "allowed_updates": ["message", "channel_post", "callback_query", "inline_query", "chosen_inline_result"]}))
             .await?;
         Ok(r.as_array().cloned().unwrap_or_default())
     }
@@ -168,6 +168,19 @@ impl Telegram {
     /// "sending photo…" at the top of the chat, for five seconds or until a message arrives
     pub async fn chat_action(&self, chat: i64, action: &str) -> Result<()> {
         self.call("sendChatAction", json!({"chat_id": chat, "action": action})).await.map(|_| ())
+    }
+
+    /// Replace the photo of a message sent through inline mode (a file_id: such
+    /// messages take no uploads)
+    pub async fn edit_inline_photo(&self, inline_message: &str, file_id: &str, caption: &str, markup: Value) -> Result<()> {
+        let media = json!({"type": "photo", "media": file_id, "caption": caption, "parse_mode": "HTML"});
+        self.call("editMessageMedia", json!({"inline_message_id": inline_message, "media": media, "reply_markup": markup}))
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn edit_inline_markup(&self, inline_message: &str, markup: Value) -> Result<()> {
+        self.call("editMessageReplyMarkup", json!({"inline_message_id": inline_message, "reply_markup": markup})).await.map(|_| ())
     }
 
     pub async fn answer_inline(&self, id: &str, results: Vec<Value>, button: Option<Value>) -> Result<()> {
