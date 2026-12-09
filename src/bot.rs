@@ -15,6 +15,8 @@ const SITE: &str = "https://samsungdeviceimage.vercel.app/";
 /// Inline answers don't wait for uploads: photos uploaded before come back in
 /// milliseconds, the rest keep uploading (no limit) and show when asked again
 const INLINE_READY: Duration = Duration::from_millis(1500);
+/// Colours of an inline answer whose full-resolution photo is uploaded ahead
+const HD_AHEAD: usize = 10;
 
 pub struct Config {
     pub admins: Vec<i64>,
@@ -450,6 +452,23 @@ impl Bot {
                 }
             }));
         }
+        // meanwhile the full-resolution versions, one after another, so that when a
+        // result is sent on_chosen only has to swap the photo
+        let ahead: Vec<(String, crate::samsung::Product)> = picked.iter().take(HD_AHEAD)
+            .map(|c| (c.to_string(), colours[c.as_str()].clone())).collect();
+        let (me, m) = (Arc::clone(self), model.clone());
+        tokio::spawn(async move {
+            for (c, product) in ahead {
+                let busy = format!("hd|{m}|{c}");
+                if !me.inline_busy.lock().unwrap_or_else(|e| e.into_inner()).insert(busy.clone()) {
+                    continue;
+                }
+                if let Err(e) = me.inline_photo(&m, &c, &product, true).await {
+                    log::debug!("full resolution ahead {m} {c}: {e:#}");
+                }
+                me.inline_busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&busy);
+            }
+        });
         let deadline = tokio::time::Instant::now() + INLINE_READY;
         let mut photos = Vec::new();
         for t in tasks {
@@ -529,13 +548,25 @@ impl Bot {
         }
         let sizes: Vec<u64> = colours.values().filter_map(|p| p.largest().map(|i| i.size)).collect();
         let caption = inline_caption(product, colour, looks_generic(&sizes));
-        match self.inline_photo(model, colour, product, true).await {
+        // usually uploaded ahead already; if that is still running, wait for it
+        let t = std::time::Instant::now();
+        let busy = format!("hd|{model}|{colour}");
+        while self.inline_busy.lock().unwrap_or_else(|e| e.into_inner()).contains(&busy) && t.elapsed() < Duration::from_secs(90) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let waited = t.elapsed();
+        let r = self.inline_photo(model, colour, product, true).await;
+        let ready = t.elapsed();
+        let r = match r {
             Ok(file_id) => self.tg.edit_inline_photo(message, &file_id, &caption, done).await,
             Err(e) => {
                 log::warn!("full resolution for inline {model} {colour}: {e:#}");
                 self.tg.edit_inline_markup(message, done).await
             }
-        }
+        };
+        log::info!("inline {model} {colour} sent: full resolution after {:.1}s (waited {:.1}s for the upload ahead, edit {:.1}s)",
+                   t.elapsed().as_secs_f32(), waited.as_secs_f32(), (t.elapsed() - ready).as_secs_f32());
+        r
     }
 
     /// "⏳ Please wait, …" while an image is fetched; its id, to delete it after
@@ -561,7 +592,9 @@ impl Bot {
             let img = product.largest().context("no image")?;
             (self.samsung.download(img).await?, small(img))
         };
+        let (t, kb) = (std::time::Instant::now(), png.len() / 1024);
         let f = self.tg.photo_file_id(chat, png, &file_name(model, colour)).await?;
+        log::info!("uploaded {model} {colour} ({kb} KB{}) in {:.1}s", if best { ", full resolution" } else { "" }, t.elapsed().as_secs_f32());
         self.db.set_inline_photo(&key, &f)?;
         Ok(f)
     }

@@ -962,3 +962,4 @@ mod tests {
         assert!(png.starts_with(b"\x89PNG"));
     }
 }
+
