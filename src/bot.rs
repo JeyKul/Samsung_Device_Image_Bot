@@ -310,7 +310,7 @@ impl Bot {
                 self.tg.send_message(chat, &text, None).await
             }
             "allow" | "disallow" => {
-                const USAGE: &str = "Usage: <code>/allow @username</code>, <code>/allow 123456789</code> (a user or group ID), or /allow alone in a group";
+                const USAGE: &str = "Usage: <code>/allow @username</code>, <code>/allow 123456789</code> (a user or group ID), /allow in reply to someone's message (or to a message of theirs forwarded here), or /allow alone in a group";
                 let allow = cmd == "allow";
                 // a user picked from the mention list who has no @username comes as a text_mention
                 let mentioned = m["entities"]
@@ -319,9 +319,27 @@ impl Bot {
                     .flatten()
                     .find(|e| e["type"] == "text_mention")
                     .and_then(|e| e["user"]["id"].as_i64());
+                // in reply to someone: the sender, or who wrote a forwarded message
+                // (unless they hide that); not a bot, not the admin themselves
+                // (in a forum group every message "replies" to its topic's first one: not a reply)
+                let reply = m.get("reply_to_message").filter(|r| r.get("forum_topic_created").is_none());
+                let replied = reply.and_then(|r| {
+                    let origin = &r["forward_origin"];
+                    let sender = if origin.is_object() { &origin["sender_user"] } else { &r["from"] };
+                    let id = sender["id"].as_i64().filter(|&id| sender["is_bot"] != true && id != user)?;
+                    if let Some(name) = sender["username"].as_str() {
+                        let _ = self.db.note_user(id, name);
+                    }
+                    Some(id)
+                });
                 let arg = args.split_whitespace().next();
                 let id = match (mentioned, arg) {
                     (Some(id), _) => id,
+                    (None, None) if replied.is_some() => replied.unwrap(),
+                    (None, None) if reply.is_some() => {
+                        let text = "Can't tell whose message that is (a bot, you, or a forward that hides its sender). Use <code>/allow @username</code> or their ID.";
+                        return self.tg.send_message(chat, text, None).await;
+                    }
                     (None, None) if !private => chat,
                     (None, None) => return self.tg.send_message(chat, USAGE, None).await,
                     (None, Some(a)) => match a.parse::<i64>() {

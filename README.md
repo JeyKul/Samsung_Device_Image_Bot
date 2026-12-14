@@ -68,7 +68,7 @@ Admins (`ADMIN_USER_IDS`) also have:
 
 | Command | |
 |---|---|
-| `/allow @username` or `/allow 123456789` | let a user or group use the bot (in a group: `/allow` alone) |
+| `/allow @username` or `/allow 123456789` | let a user or group use the bot (in reply to someone's message, or to one of theirs forwarded to the bot: that person; in a group: `/allow` alone) |
 | `/disallow @username` or `/disallow 123456789` | take that back, with its watches |
 | `/users` | who is allowed, and who is let in on first contact |
 | `/checkall` | run the daily check now |
