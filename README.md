@@ -74,7 +74,7 @@ Admins (`ADMIN_USER_IDS`) also have these. Users they `/approve` get all of them
 | `/unapprove @username` or `/unapprove 123456789` | take that back |
 | `/users` | who is allowed and approved, and who gets that on first contact |
 | `/checkall` | run the daily check now |
-| `/checkall SM-S95xx` | which model numbers of a pattern Samsung knows, by name (Galaxy S27, +, Pro, Ultra), and whether each has real images or still Samsung's placeholder, with a button per device. `x` is any digit; an `x` right after the three-digit number is any usual variant (B, U, U1, N, 0, W, E); up to 10,000 numbers (`SM-Sxxxx`: 7000, about 25 s) |
+| `/checkall SM-S95xx` | which model numbers of a pattern Samsung knows, by name (Galaxy S27, +, Pro, Ultra), and whether each has real images or still Samsung's placeholder, with a button per device. `x` is any digit; an `x` right after the three-digit number is any usual variant (B, U, U1, N, 0, W, E); up to 10,000 numbers (`SM-Sxxxx`: 7000, about 25 s). Devices seen with real images before (by `/checkall` or the device finder) are skipped, as the placeholder never comes back: `/checkall SM-Sxxxx all` includes them |
 | `/discover` | run the device finder now |
 | `/stats` | watch counts, last check |
 | `/broadcast text` | send a message (HTML) to everyone who has used the bot (`/start`, a command, a button or an inline search) and to every watching, subscribed or allowed chat; you get it first, so broken HTML stops it there |

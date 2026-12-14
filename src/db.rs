@@ -61,7 +61,9 @@ impl Db {
                  username TEXT PRIMARY KEY, user_id INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT (unixepoch()));
              CREATE TABLE IF NOT EXISTS pending_allow (username TEXT PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));
              CREATE TABLE IF NOT EXISTS approved (user_id INTEGER PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));
-             CREATE TABLE IF NOT EXISTS pending_approve (username TEXT PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));",
+             CREATE TABLE IF NOT EXISTS pending_approve (username TEXT PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));
+             CREATE TABLE IF NOT EXISTS released (
+                 model TEXT PRIMARY KEY, name TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT (unixepoch()));",
         )?;
         Ok(Db(Mutex::new(c)))
     }
@@ -268,6 +270,26 @@ impl Db {
     /// The marketing name the device finder saw a model under
     pub fn known_name(&self, model: &str) -> Result<Option<String>> {
         Ok(self.conn().query_row("SELECT name FROM known WHERE model = ?1", params![model], |r| r.get(0)).optional()?)
+    }
+
+    /// Model numbers the product API showed real images for (no placeholder any
+    /// more, which doesn't come back): /checkall patterns skip them
+    pub fn add_released(&self, models: &[(String, String)]) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        for (model, name) in models {
+            tx.execute("INSERT OR IGNORE INTO released (model, name) VALUES (?1, ?2)", params![model, name])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// model -> marketing name
+    pub fn released(&self) -> Result<std::collections::HashMap<String, String>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT model, name FROM released")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     pub fn add_known(&self, model: &str, name: &str) -> Result<()> {

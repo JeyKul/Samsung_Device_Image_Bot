@@ -1,11 +1,12 @@
 //! Commands, colour buttons and the daily watcher
 
 use crate::db::{Db, Role, State};
-use crate::samsung::{colour_in_code, looks_generic, FoundImages, pick, valid_model, Colours, Samsung, NO_COLOUR, PLACEHOLDER_SHA256};
+use crate::samsung::{colour_in_code, looks_generic, Found, FoundImages, pick, valid_model, Colours, Samsung, NO_COLOUR, PLACEHOLDER_SHA256};
 use crate::telegram::{esc, Telegram};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -105,7 +106,8 @@ fn crc32(data: &[u8]) -> u32 {
 const STAFF_HELP: &str = "\n\n<b>Admin</b>\n\
 /checkall – run the daily check now\n\
 /checkall <code>SM-S95xB</code> – which of these model numbers Samsung knows, and whether it has real images yet \
-(<code>x</code> = any digit; a last <code>x</code> after the number = the usual variants B, U, U1, N, 0, W, E)\n\
+(<code>x</code> = any digit; a last <code>x</code> after the number = the usual variants B, U, U1, N, 0, W, E); \
+devices seen with real images before are skipped, add <code>all</code> to include them\n\
 /discover – look for new devices now\n\
 /stats – watch counts\n\
 /users – who is allowed and approved\n\
@@ -1021,14 +1023,40 @@ impl Bot {
         self.tg.send_album(chat, photos, &caption).await
     }
 
-    /// /checkall PATTERN: which of the model numbers it stands for Samsung knows,
-    /// by name, and whether each shows real images or Samsung's placeholder
-    async fn check_pattern(&self, chat: i64, pattern: &str) -> Result<()> {
-        let codes = match pattern_codes(pattern) {
+    /// Remembers the found models with real images: /checkall patterns skip them
+    fn note_released(&self, found: &BTreeMap<String, Found>) {
+        let real: Vec<(String, String)> =
+            found.iter().filter(|(_, f)| f.images == FoundImages::Real).map(|(m, f)| (m.clone(), f.name.clone())).collect();
+        if let Err(e) = self.db.add_released(&real) {
+            log::warn!("recording released models: {e:#}");
+        }
+    }
+
+    /// /checkall PATTERN [all]: which of the model numbers it stands for Samsung
+    /// knows, by name, and whether each shows real images or Samsung's
+    /// placeholder. Models seen with real images before are skipped, unless "all".
+    async fn check_pattern(&self, chat: i64, args: &str) -> Result<()> {
+        let codes = match pattern_codes(args) {
             Ok(c) => c,
             Err(e) => return self.tg.send_message(chat, &e, None).await,
         };
-        let shown = esc(&pattern.split_whitespace().next().unwrap_or("").to_uppercase());
+        let pattern = args.split_whitespace().next().unwrap_or("").to_uppercase();
+        let shown = esc(&pattern);
+        let all = args.split_whitespace().nth(1).is_some_and(|a| a.eq_ignore_ascii_case("all"));
+        let released = if all { Default::default() } else { self.db.released()? };
+        let (skipped, codes): (Vec<String>, Vec<String>) = codes.into_iter().partition(|c| released.contains_key(c));
+        let mut skipped_names: Vec<&String> = skipped.iter().filter_map(|c| released.get(c)).collect();
+        skipped_names.sort();
+        skipped_names.dedup();
+        let skip_line = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n⏭ {} released devices skipped ({} numbers, real images seen before): <code>/checkall {shown} all</code> shows them",
+                skipped_names.len(),
+                skipped.len()
+            )
+        };
         let wait = self.tg.send_message_id(chat, &format!("🔎 Asking Samsung about {} model numbers ({shown})…", codes.len())).await.ok();
         let t = std::time::Instant::now();
         let found = self.samsung.find(&codes).await;
@@ -1039,9 +1067,11 @@ impl Bot {
             Ok(f) => f,
             Err(e) => return self.tg.send_message(chat, &format!("Samsung didn't answer: {}", esc(&format!("{e:#}"))), None).await,
         };
+        self.note_released(&found);
         let took = format!("{} model numbers checked in {:.0} s", codes.len(), t.elapsed().as_secs_f32());
         if found.is_empty() {
-            return self.tg.send_message(chat, &format!("🔎 <b>{shown}</b>: Samsung knows none of them.\n<i>{took}</i>"), None).await;
+            let none = if skipped.is_empty() { "Samsung knows none of them." } else { "nothing new: Samsung knows none of the others." };
+            return self.tg.send_message(chat, &format!("🔎 <b>{shown}</b>: {none}{skip_line}\n<i>{took}</i>"), None).await;
         }
         // one line per marketing name, in model number order
         let mut groups: Vec<(String, Vec<(String, FoundImages)>)> = Vec::new();
@@ -1073,6 +1103,7 @@ impl Bot {
                 (r, p) => format!("🖼 {r} with real images · 🫥 {p} still the placeholder"),
             }
         );
+        text += &skip_line;
         let mut lines = Vec::new();
         for (name, v) in &groups {
             let icon = match status(v) {
@@ -1131,10 +1162,11 @@ impl Bot {
 
     async fn discover_pattern(&self, pattern: &str) -> Result<usize> {
         let key = format!("discover_seeded:{pattern}");
-        let known = self.samsung.known(&Self::expand(pattern)).await?;
+        let known = self.samsung.find(&Self::expand(pattern)).await?;
+        self.note_released(&known);
         let seeded = self.db.get_meta(&key)?.is_some();
         let mut found = 0;
-        for (model, name) in known {
+        for (model, name) in known.into_iter().map(|(m, f)| (m, f.name)) {
             if self.db.is_known(&model)? {
                 continue;
             }

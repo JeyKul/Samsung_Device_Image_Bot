@@ -821,11 +821,6 @@ impl Samsung {
         Ok(p.and_then(|p| parse_product(p).map(|pr| Colours::from([(colour_of(p), pr)]))).unwrap_or_default())
     }
 
-    /// Which of these model numbers Samsung knows (API_BATCH per request): model -> marketing name
-    pub async fn known(&self, models: &[String]) -> Result<BTreeMap<String, String>> {
-        Ok(self.find(models).await?.into_iter().map(|(m, f)| (m, f.name)).collect())
-    }
-
     /// Which of these model numbers Samsung knows, with what its default product
     /// shows: API_BATCH codes per request, FIND_PARALLEL requests at a time
     pub async fn find(&self, models: &[String]) -> Result<BTreeMap<String, Found>> {
