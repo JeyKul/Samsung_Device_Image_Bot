@@ -14,11 +14,12 @@
 //!    product API Samsung's Settings app uses through SCPMAgent
 //!    (com.samsung.android.scpm), with a made-up device's token, and then as
 //!    one batched request for real codes.
-//! 5. When nothing above knows the model, the old way: the product API's default
-//!    product and its colour scan (all 676 two-letter codes), then the same colour
-//!    scan on the public store (every colour, revision and market of the model's
-//!    region, as HEAD requests), and last Samsung's placeholder for a model Samsung
-//!    told us about before (saved colours, the device finder).
+//! 5. When nothing above knows the model: the product API's default product
+//!    (/pki/v1; its 676-colour scan needs a system app's token since December
+//!    2026), the colour scan on the public store (every colour, revision and
+//!    market of the model's region, as HEAD requests), Samsung's placeholder for
+//!    a model Samsung told us about before (saved colours, the device finder),
+//!    and last that default product.
 //!
 //! Full write-up: https://github.com/JeyKul/Samsung_Device_Image
 
@@ -29,13 +30,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
 const APP_ID: &str = "o5xg4fkos4"; // SCPMAgent's Samsung Cloud app id
-const APP_VERSION: &str = "3.3.11.2";
-const CORE_SDK: &str = "1.2.000012";
-const DOS_SDK: &str = "1.0.0807";
+const APP_VERSION: &str = "9.0.09.2"; // SCPMAgent 9.0.09.2 (Dec 2026); stale versions get a 400 at the PKI gateway
+const CORE_SDK: &str = "1.2.1003";
+const DOS_SDK: &str = "1.2.1003";
 const CLIENT_MODEL: &str = "SM-T970";
 const BUILD: &str = "T970XXS7DXH1";
 const SDK: &str = "30";
 const RELEASE: &str = "11";
+const ONEUI: &str = "3.0.0";
 const CSC: &str = "DBT";
 const CC3: &str = "DEU";
 
@@ -150,7 +152,7 @@ pub struct Samsung {
 }
 
 fn ua(lib: &str, ver: &str) -> String {
-    format!("{CLIENT_MODEL}; {BUILD}; com.samsung.android.scpm={APP_VERSION}; android sdk={SDK}, sw={RELEASE}; {lib}={ver};")
+    format!("{CLIENT_MODEL}; {BUILD}; com.samsung.android.scpm={APP_VERSION}; android sdk={SDK}, sw={RELEASE}, oneui={ONEUI}; {lib}={ver}, kmx=NONE, sa=NONE;")
 }
 
 /// DeviceId.generateStrongDeviceIDHash: PBKDF2WithHmacSHA1, salt "LINDOR", 30 rounds, 128 bits
@@ -530,7 +532,7 @@ impl Samsung {
         bail!("Samsung refused the token")
     }
 
-    /// A product API call. Since December 2026 it mostly fails (400, timeouts):
+    /// A product API call. It can fail (400 when the client versions go stale, timeouts):
     /// after a failure it is skipped for API_PAUSE, so lookups don't wait on it.
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
         if let Some(at) = *self.api_failed.lock().await {
@@ -733,30 +735,6 @@ impl Samsung {
         )))
     }
 
-    /// The product API's colour scan: every colour it has images of. There is no
-    /// listing call, so all 676 two-letter codes are asked for, 100 per request.
-    /// Refused to device tokens since 4 December 2026 (403 "allowedScope: scpm.device").
-    async fn api_scan(&self, model: &str) -> Result<Colours> {
-        let codes: Vec<String> = (b'A'..=b'Z')
-            .flat_map(|a| (b'A'..=b'Z').map(move |b| format!("{}{}", a as char, b as char)))
-            .collect();
-        let requests = codes.chunks(100).map(|chunk| {
-            let pairs: Vec<Value> = chunk.iter().map(|c| json!({"modelName": model, "color": c})).collect();
-            self.post("/pki/v2/products/fetch-by-model-names-and-colors", json!({"modelNamesAndColors": pairs}))
-        });
-        let mut found = Colours::new();
-        for j in futures::future::try_join_all(requests).await? {
-            if let Some(obj) = j["products"][model].as_object() {
-                for (c, p) in obj {
-                    if let Some(p) = parse_product(p) {
-                        found.insert(c.clone(), p);
-                    }
-                }
-            }
-        }
-        Ok(found)
-    }
-
     /// The colour scan on the public store: which of the model's possible retail
     /// codes (scan_codes: some 8000, or a few dozen for its known colours) the
     /// store keeps, by HEAD requests. Kept a day, one scan at a time.
@@ -810,9 +788,7 @@ impl Samsung {
 
     /// The model's default product (no colour variants known), through the product API
     async fn default_colour(&self, model: &str) -> Result<Colours> {
-        let j = self.post("/pki/v2/products/fetch", json!({"modelNames": [model]})).await?;
-        let p = &j["products"][model];
-        Ok(parse_product(p).map(|pr| Colours::from([(colour_of(p), pr)])).unwrap_or_default())
+        self.by_code(model).await
     }
 
     /// The product with this full product code, through the product API. Galaxy
@@ -827,10 +803,11 @@ impl Samsung {
     pub async fn known(&self, models: &[String]) -> Result<BTreeMap<String, String>> {
         let mut out = BTreeMap::new();
         for chunk in models.chunks(100) {
-            let j = self.post("/pki/v2/products/fetch", json!({"modelNames": chunk})).await?;
-            if let Some(obj) = j["products"].as_object() {
-                for (m, p) in obj {
-                    out.insert(m.clone(), p["marketingName"].as_str().unwrap_or(m).to_string());
+            // codes Samsung doesn't know are left out of the answer
+            let j = self.post("/pki/v1/products/fetch", json!({"modelCodes": chunk})).await?;
+            for p in j["products"].as_array().into_iter().flatten() {
+                if let Some(m) = p["modelCode"].as_str() {
+                    out.insert(m.to_string(), p["marketingName"].as_str().unwrap_or(m).to_string());
                 }
             }
         }
@@ -930,7 +907,7 @@ impl Samsung {
                     }
                 }
             }
-            // the product API last; it mostly fails now, which only means it found nothing
+            // the product API last; when it fails, that only means it found nothing
             match self.by_code(model).await {
                 Ok(c) if !c.is_empty() => return Ok(c),
                 Ok(_) => {}
@@ -958,21 +935,16 @@ impl Samsung {
             Ok(None) => {}
             Err(e) => log::debug!("store {base}: {e:#}"),
         }
-        // the old way: the product API's default product, then its colour scan
-        match self.default_colour(base).await {
-            Ok(c) if !c.is_empty() => {
-                match self.api_scan(base).await {
-                    Ok(all) if !all.is_empty() => return Ok(all),
-                    Ok(_) => {}
-                    Err(e) => log::debug!("product API colour scan {base}: {e:#}"),
-                }
-                return Ok(c);
+        // the product API's default product (one colour; its colour scan needs a
+        // system app's token now, so the colours come from the store scan below)
+        let default = match self.default_colour(base).await {
+            Ok(c) => c,
+            Err(e) => {
+                log::debug!("product API {base}: {e:#}");
+                Colours::new()
             }
-            Ok(_) => {}
-            // it mostly fails now: the other ways below still answer
-            Err(e) => log::debug!("product API {base}: {e:#}"),
-        }
-        // the colour scan again, on the public store: only the colours written down
+        };
+        // the colour scan, on the public store: only the colours written down
         // for the model (saved), all of them for a model never seen
         let mut known: Vec<String> = codes.iter().filter_map(|c| retail_colour(c)).collect();
         known.sort();
@@ -991,6 +963,9 @@ impl Samsung {
         if !c.is_empty() {
             log::info!("{model}: Samsung's placeholder ({} colours)", c.len());
             return Ok(c);
+        }
+        if !default.is_empty() {
+            return Ok(default);
         }
         if base != model {
             if let Ok(c) = self.by_code(model).await {
