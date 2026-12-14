@@ -54,6 +54,9 @@ async fn main() -> Result<()> {
         cfg: Config { admins, public, check_every: Duration::from_secs(hours * 3600), channel, discover, inline_cache },
         inline_latest: Default::default(),
         inline_busy: Default::default(),
+        checkall_at: Default::default(),
+        checkall_busy: Default::default(),
+        button_at: Default::default(),
     });
 
     let me = bot.tg.call("getMe", json!({})).await.context("Telegram rejected the token")?;
@@ -77,6 +80,7 @@ async fn main() -> Result<()> {
     }
 
     tokio::spawn(bot.clone().watcher());
+    tokio::spawn(bot.clone().api_monitor());
 
     let poll = {
         let bot = bot.clone();

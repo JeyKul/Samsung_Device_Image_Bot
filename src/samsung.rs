@@ -33,8 +33,9 @@ use tokio::sync::Mutex;
 /// or more codes of which only a few exist (seen December 2026), which is what
 /// the device finder's guesses look like; 29 and fewer always pass.
 const API_BATCH: usize = 25;
-/// Product API requests at a time in a pattern search
-const FIND_PARALLEL: usize = 4;
+/// Gap between the product API requests of a pattern search (one at a time):
+/// thousands of them in a few minutes made Samsung stop answering (December 2026)
+const FIND_GAP: Duration = Duration::from_millis(250);
 const APP_ID: &str = "o5xg4fkos4"; // SCPMAgent's Samsung Cloud app id
 const APP_VERSION: &str = "9.0.09.2"; // SCPMAgent 9.0.09.2 (Dec 2026); stale versions get a 400 at the PKI gateway
 const CORE_SDK: &str = "1.2.1003";
@@ -75,9 +76,13 @@ const HD_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Browser-like: samsung.com serves its support pages to browsers
 const PAGE_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
-/// How long the product API is asked at most per request, and left alone after it failed
+/// How long the product API is asked at most per request
 const API_TIMEOUT: Duration = Duration::from_secs(10);
-const API_PAUSE: Duration = Duration::from_secs(30 * 60);
+/// Left alone after Samsung stops answering (a rate limit: it drops the requests):
+/// 10, 20, 40, then 60 minutes between tries
+const LIMIT_PAUSE: [u64; 4] = [10, 20, 40, 60];
+/// Left alone after a server error
+const ERROR_PAUSE: Duration = Duration::from_secs(5 * 60);
 
 /// Revision letters (the letter after the colour) the store colour scan tries
 const SCAN_REVISIONS: &str = "ABCDEF";
@@ -169,8 +174,51 @@ pub struct Samsung {
     /// Store colour scans: model -> the retail codes found; one scan at a time
     scans: Mutex<HashMap<String, (Instant, Vec<String>)>>,
     scan_lock: Mutex<()>,
-    /// When the product API last failed: it is skipped for API_PAUSE after
-    api_failed: Mutex<Option<Instant>>,
+    /// Set while the product API is left alone (rate limit or server error)
+    api_pause: Mutex<Option<ApiPause>>,
+    /// Rate limit started / ended, for the bot to tell its admins
+    api_events: Mutex<Vec<ApiEvent>>,
+}
+
+/// The product API is left alone until `next_try`
+#[derive(Clone, Debug)]
+pub struct ApiPause {
+    pub since: Instant,
+    pub next_try: Instant,
+    /// failed tries in a row
+    pub strikes: usize,
+    /// a rate limit (Samsung stopped answering), not a server error
+    pub limited: bool,
+    pub why: String,
+}
+
+impl ApiPause {
+    /// "rate limiting us for 12 min, next try in 8 min"
+    pub fn describe(&self) -> String {
+        let mins = |d: Duration| (d.as_secs() + 59) / 60;
+        format!(
+            "{} for {} min, next try in {} min",
+            if self.limited { "Samsung is rate limiting the product API" } else { "Samsung's product API is failing" },
+            self.since.elapsed().as_secs() / 60,
+            mins(self.next_try.saturating_duration_since(Instant::now()))
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ApiEvent {
+    Limited(String),
+    Back(Duration),
+}
+
+/// How a product API call failed
+enum Failure {
+    /// no answer, a dropped connection, 429, a refused registration: Samsung is limiting us
+    Limited,
+    /// 5xx: Samsung's trouble
+    Server,
+    /// this request only (400 for a batch, 403 for a scope): the API itself is fine
+    Request,
 }
 
 fn ua(lib: &str, ver: &str) -> String {
@@ -461,7 +509,8 @@ impl Samsung {
             hd: Mutex::new(HashMap::new()),
             scans: Mutex::new(HashMap::new()),
             scan_lock: Mutex::new(()),
-            api_failed: Mutex::new(None),
+            api_pause: Mutex::new(None),
+            api_events: Mutex::new(Vec::new()),
         }
     }
 
@@ -554,34 +603,108 @@ impl Samsung {
         bail!("Samsung refused the token")
     }
 
-    /// A product API call. It can fail (400 when the client versions go stale, timeouts):
-    /// after a failure it is skipped for API_PAUSE, so lookups don't wait on it.
+    /// A product API call. When Samsung stops answering (its rate limit drops our
+    /// requests) or fails, the API is left alone for a while (LIMIT_PAUSE,
+    /// ERROR_PAUSE), so lookups don't wait on it; the first call after that is the retry.
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
-        if let Some(at) = *self.api_failed.lock().await {
-            if at.elapsed() < API_PAUSE {
-                bail!("product lookup skipped: the product API failed {} min ago", at.elapsed().as_secs() / 60);
+        if let Some(p) = self.api_pause().await {
+            if Instant::now() < p.next_try {
+                bail!("product lookup skipped: {}", p.describe());
             }
         }
-        let r = match tokio::time::timeout(API_TIMEOUT, self.request(path, Some(&body))).await {
-            Ok(Ok(r)) => r,
+        let (failure, err) = match tokio::time::timeout(API_TIMEOUT, self.request(path, Some(&body))).await {
+            Err(_) => (Failure::Limited, anyhow::anyhow!("product lookup failed: no answer in {}s", API_TIMEOUT.as_secs())),
             Ok(Err(e)) => {
-                *self.api_failed.lock().await = Some(Instant::now());
-                return Err(e);
+                // a dropped or timed-out connection, or a refused registration
+                let net = e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_timeout() || r.is_connect() || r.is_request()));
+                let refused = format!("{e:#}").contains("registration failed") || format!("{e:#}").contains("discovery failed");
+                (if net || refused { Failure::Limited } else { Failure::Server }, e)
             }
-            Err(_) => {
-                *self.api_failed.lock().await = Some(Instant::now());
-                bail!("product lookup failed: no answer in {}s", API_TIMEOUT.as_secs());
+            Ok(Ok(r)) if r.status().is_success() => {
+                let j: Value = r.json().await?;
+                self.api_ok().await;
+                return Ok(j);
+            }
+            Ok(Ok(r)) => {
+                let st = r.status();
+                let failure = if st == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    Failure::Limited
+                } else if st.is_server_error() {
+                    Failure::Server
+                } else {
+                    Failure::Request
+                };
+                (failure, anyhow::anyhow!("product lookup failed ({st}: {})", why(&r.text().await.unwrap_or_default())))
             }
         };
-        if !r.status().is_success() {
-            let st = r.status();
-            // a 403 refuses one call to device tokens (the colour scan), not the API
-            if st != reqwest::StatusCode::FORBIDDEN {
-                *self.api_failed.lock().await = Some(Instant::now());
+        self.api_failed(failure, &format!("{err:#}")).await;
+        Err(err)
+    }
+
+    /// The product API answered: a pause ends
+    async fn api_ok(&self) {
+        if let Some(p) = self.api_pause.lock().await.take() {
+            log::info!("product API back after {} min", p.since.elapsed().as_secs() / 60);
+            if p.limited {
+                self.api_events.lock().await.push(ApiEvent::Back(p.since.elapsed()));
             }
-            bail!("product lookup failed ({st}: {})", why(&r.text().await.unwrap_or_default()));
         }
-        Ok(r.json().await?)
+    }
+
+    async fn api_failed(&self, failure: Failure, why: &str) {
+        let limited = match failure {
+            Failure::Request => {
+                log::warn!("{why}");
+                return;
+            }
+            Failure::Limited => true,
+            Failure::Server => false,
+        };
+        let mut pause = self.api_pause.lock().await;
+        let now = Instant::now();
+        let strikes = pause.as_ref().map_or(0, |p| p.strikes) + 1;
+        let wait = if limited {
+            Duration::from_secs(60 * LIMIT_PAUSE[(strikes - 1).min(LIMIT_PAUSE.len() - 1)])
+        } else {
+            ERROR_PAUSE
+        };
+        let was_limited = pause.as_ref().is_some_and(|p| p.limited);
+        log::warn!("{why}: product API left alone for {} min (failure {strikes} in a row)", wait.as_secs() / 60);
+        *pause = Some(ApiPause {
+            since: pause.as_ref().map_or(now, |p| p.since),
+            next_try: now + wait,
+            strikes,
+            limited: limited || was_limited,
+            why: why.to_string(),
+        });
+        if limited && !was_limited {
+            self.api_events.lock().await.push(ApiEvent::Limited(why.to_string()));
+        }
+    }
+
+    /// Whether the product API is being left alone, and until when
+    pub async fn api_pause(&self) -> Option<ApiPause> {
+        self.api_pause.lock().await.clone()
+    }
+
+    /// Rate limit started or ended since the last call
+    pub async fn take_api_events(&self) -> Vec<ApiEvent> {
+        std::mem::take(&mut *self.api_events.lock().await)
+    }
+
+    /// One small request to see whether the product API answers again: when its
+    /// pause is over, or at once with `now` (an admin asking). true if it answers.
+    pub async fn probe_api(&self, now: bool) -> bool {
+        {
+            let mut pause = self.api_pause.lock().await;
+            match pause.as_mut() {
+                None => return true,
+                Some(p) if now => p.next_try = Instant::now(),
+                Some(p) if Instant::now() < p.next_try => return false,
+                Some(_) => {}
+            }
+        }
+        self.post("/pki/v1/products/fetch", json!({"modelCodes": ["SM-S928B"]})).await.is_ok()
     }
 
     /// GET from one of Samsung's public servers, as text
@@ -824,17 +947,15 @@ impl Samsung {
     /// Which of these model numbers Samsung knows, with what its default product
     /// shows: API_BATCH codes per request, FIND_PARALLEL requests at a time
     pub async fn find(&self, models: &[String]) -> Result<BTreeMap<String, Found>> {
-        use futures::StreamExt;
-        let bodies: Vec<Value> = models.chunks(API_BATCH).map(|chunk| json!({"modelCodes": chunk})).collect();
-        let answers: Vec<Result<Value>> = futures::stream::iter(bodies)
-            .map(|body| self.post("/pki/v1/products/fetch", body))
-            .buffered(FIND_PARALLEL)
-            .collect()
-            .await;
         let mut out = BTreeMap::new();
-        for j in answers {
+        for (n, chunk) in models.chunks(API_BATCH).enumerate() {
+            if n > 0 {
+                tokio::time::sleep(FIND_GAP).await;
+            }
+            // stops at the first failure: a rate limit would fail every other request too
+            let j = self.post("/pki/v1/products/fetch", json!({"modelCodes": chunk})).await?;
             // codes Samsung doesn't know are left out of the answer
-            for p in j?["products"].as_array().into_iter().flatten() {
+            for p in j["products"].as_array().into_iter().flatten() {
                 let Some(m) = p["modelCode"].as_str() else { continue };
                 let largest = parse_product(p).and_then(|pr| pr.largest().cloned());
                 out.insert(

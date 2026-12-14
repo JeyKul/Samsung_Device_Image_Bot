@@ -73,10 +73,10 @@ Admins (`ADMIN_USER_IDS`) also have these. Users they `/approve` get all of them
 | `/approve @username` or `/approve 123456789` | give a user the commands below (or in reply to their message); they also may use a private bot |
 | `/unapprove @username` or `/unapprove 123456789` | take that back |
 | `/users` | who is allowed and approved, and who gets that on first contact |
-| `/checkall` | run the daily check now |
-| `/checkall SM-S95xx` | which model numbers of a pattern Samsung knows, by name (Galaxy S27, +, Pro, Ultra), and whether each has real images or still Samsung's placeholder, with a button per device. `x` is any digit; an `x` right after the three-digit number is any usual variant (B, U, U1, N, 0, W, E); up to 10,000 numbers (`SM-Sxxxx`: 7000, about 25 s). Devices seen with real images before (by `/checkall` or the device finder) are skipped, as the placeholder never comes back: `/checkall SM-Sxxxx all` includes them |
+| `/checkall` | run the daily check now (one `/checkall` at a time; approved users one every 2 minutes) |
+| `/checkall SM-S95xx` | which model numbers of a pattern Samsung knows, by name (Galaxy S27, +, Pro, Ultra), and whether each has real images or still Samsung's placeholder, with a button per device. `x` is any digit; an `x` right after the three-digit number is any usual variant (B, U, U1, N, 0, W, E); up to 10,000 numbers (`SM-Sxxxx`: 7000, about 25 s). Devices seen with real images before (by `/checkall` or the device finder) are skipped, as the placeholder never comes back: `/checkall SM-Sxxxx all` includes them. One request at a time (`SM-Sxxxx` takes about 2 minutes), as thousands in a few minutes make Samsung stop answering. Its device buttons: one press per 15 s for approved users |
 | `/discover` | run the device finder now |
-| `/stats` | watch counts, last check |
+| `/stats` | watch counts, last check, whether the product API answers |
 | `/broadcast text` | send a message (HTML) to everyone who has used the bot (`/start`, a command, a button or an inline search) and to every watching, subscribed or allowed chat; you get it first, so broken HTML stops it there |
 
 Someone who isn't allowed gets their ID from the bot, to send to an admin.
@@ -175,3 +175,14 @@ The images belong to Samsung.
 
 MIT with an attribution clause: see [LICENSE](LICENSE). Credit
 "Samsung Device Image by JeyKul" wherever you use it.
+
+### When Samsung rate limits the product API
+
+Too many product API requests in a short time (several full `/checkall SM-Sxxxx`
+searches, December 2026) make Samsung drop the bot's requests to
+`odm.samsungcloud.com` for a while (about 20 minutes that time); the rest of
+Samsung Cloud keeps answering. The bot notices (no answer, a dropped
+connection, 429), leaves the product API alone for 10, 20, 40, then every 60
+minutes between tries, and messages admins and approved users when that
+starts and ends. Lookups keep working through the store meanwhile; a pattern
+`/checkall` answers with the wait, an admin's tries the API once first.

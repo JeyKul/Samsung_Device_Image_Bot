@@ -1,7 +1,7 @@
 //! Commands, colour buttons and the daily watcher
 
 use crate::db::{Db, Role, State};
-use crate::samsung::{colour_in_code, looks_generic, Found, FoundImages, pick, valid_model, Colours, Samsung, NO_COLOUR, PLACEHOLDER_SHA256};
+use crate::samsung::{colour_in_code, looks_generic, ApiEvent, Found, FoundImages, pick, valid_model, Colours, Samsung, NO_COLOUR, PLACEHOLDER_SHA256};
 use crate::telegram::{esc, Telegram};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -40,6 +40,27 @@ pub struct Bot {
     pub inline_latest: std::sync::Mutex<std::collections::HashMap<i64, String>>,
     /// Inline photos being uploaded ("model|colour"), so a repeated query doesn't upload them twice
     pub inline_busy: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// When the last /checkall started (one every CHECKALL_GAP, admins excepted)
+    pub checkall_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// A /checkall is running
+    pub checkall_busy: std::sync::atomic::AtomicBool,
+    /// When each user last pressed a /checkall result button (one per BUTTON_GAP, admins excepted)
+    pub button_at: std::sync::Mutex<std::collections::HashMap<i64, std::time::Instant>>,
+}
+
+/// One /checkall result button press per user per this
+const BUTTON_GAP: Duration = Duration::from_secs(15);
+
+/// One /checkall per this, for approved users (Samsung's rate limit)
+const CHECKALL_GAP: Duration = Duration::from_secs(120);
+
+/// Clears Bot::checkall_busy when a /checkall ends, however it ends
+struct Busy<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 const HELP: &str = "<b>Samsung Device Image</b>\n\
@@ -474,8 +495,14 @@ impl Bot {
                 }
                 self.tg.send_message(chat, &text, None).await
             }
-            "checkall" if !args.is_empty() => self.check_pattern(chat, &args).await,
             "checkall" => {
+                let _busy = match self.checkall_gate(chat, admin, !args.is_empty()).await? {
+                    Some(b) => b,
+                    None => return Ok(()),
+                };
+                if !args.is_empty() {
+                    return self.check_pattern(chat, &args).await;
+                }
                 let models = self.db.all_watched()?;
                 self.tg.send_message(chat, &format!("Checking {} models…", models.len()), None).await?;
                 let changed = self.check(&models).await;
@@ -486,7 +513,11 @@ impl Bot {
                 let (chats, models) = self.db.counts()?;
                 let last = self.db.get_meta("last_check")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                 let ago = if last == 0 { "never".to_string() } else { format!("{} min ago", (unix() - last) / 60) };
-                let text = format!("{chats} chats watch {models} models. Last daily check: {ago}.");
+                let api = match self.samsung.api_pause().await {
+                    Some(p) => format!("⏳ {}.\nLast error: <i>{}</i>", p.describe(), esc(&p.why)),
+                    None => "✅ answering.".to_string(),
+                };
+                let text = format!("{chats} chats watch {models} models. Last daily check: {ago}.\nProduct API: {api}");
                 self.tg.send_message(chat, &text, None).await
             }
             _ if private => self.tg.send_message(chat, "Unknown command. /help lists them.", None).await,
@@ -534,6 +565,21 @@ impl Bot {
             }
             // a model from a /checkall pattern search: its images as a new message
             "i" => {
+                if !self.is_admin(user) {
+                    let wait = {
+                        let mut at = self.button_at.lock().unwrap_or_else(|e| e.into_inner());
+                        let left = at.get(&user).map_or(Duration::ZERO, |t| BUTTON_GAP.saturating_sub(t.elapsed()));
+                        if left.is_zero() {
+                            at.retain(|_, t| t.elapsed() < BUTTON_GAP);
+                            at.insert(user, std::time::Instant::now());
+                        }
+                        left
+                    };
+                    if !wait.is_zero() {
+                        let text = format!("⏳ One device every {} s: wait {} s.", BUTTON_GAP.as_secs(), wait.as_secs() + 1);
+                        return self.tg.answer_callback(id, Some(&text)).await;
+                    }
+                }
                 self.tg.answer_callback(id, Some("⏳ Please wait, getting the images…")).await?;
                 let _ = self.tg.chat_action(chat, "upload_photo").await;
                 self.show(chat, model, None, None).await
@@ -1021,6 +1067,85 @@ impl Bot {
         }
         caption += CREDIT;
         self.tg.send_album(chat, photos, &caption).await
+    }
+
+    /// Whether a /checkall may run now: one at a time, one every CHECKALL_GAP
+    /// (admins excepted), and a pattern search only while Samsung's product API
+    /// answers (for an admin, one try at once). Says why not, and returns None.
+    async fn checkall_gate(&self, chat: i64, admin: bool, pattern: bool) -> Result<Option<Busy<'_>>> {
+        use std::sync::atomic::Ordering;
+        if !admin {
+            let last = *self.checkall_at.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = last {
+                let left = CHECKALL_GAP.saturating_sub(at.elapsed());
+                if !left.is_zero() {
+                    let text = format!("⏳ One /checkall every {} minutes: the next in {} s.", CHECKALL_GAP.as_secs() / 60, left.as_secs() + 1);
+                    self.tg.send_message(chat, &text, None).await?;
+                    return Ok(None);
+                }
+            }
+        }
+        if pattern {
+            if let Some(p) = self.samsung.api_pause().await {
+                let answers = if admin {
+                    self.tg.send_message(chat, "⏳ The product API was paused; trying it once…", None).await?;
+                    self.samsung.probe_api(true).await
+                } else {
+                    self.samsung.probe_api(false).await
+                };
+                if !answers {
+                    let p = self.samsung.api_pause().await.unwrap_or(p);
+                    let text = format!(
+                        "⏳ {}. Lookups still work through Samsung's store; admins get a message when it's back.",
+                        p.describe()
+                    );
+                    self.tg.send_message(chat, &text, None).await?;
+                    return Ok(None);
+                }
+            }
+        }
+        if self.checkall_busy.swap(true, Ordering::SeqCst) {
+            self.tg.send_message(chat, "⏳ A /checkall is running already: wait for its answer.", None).await?;
+            return Ok(None);
+        }
+        *self.checkall_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        Ok(Some(Busy(&self.checkall_busy)))
+    }
+
+    /// Watches Samsung's product API while it is paused: retries it when the
+    /// pause is over, and tells admins and approved users when a rate limit
+    /// starts and ends
+    pub async fn api_monitor(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if self.samsung.api_pause().await.is_some() {
+                self.samsung.probe_api(false).await;
+            }
+            for event in self.samsung.take_api_events().await {
+                let text = match event {
+                    ApiEvent::Limited(why) => format!(
+                        "⏳ Samsung stopped answering the product API: a rate limit, most likely. The bot leaves it alone \
+                         and tries again after 10, 20, 40, then every 60 minutes; images still come from Samsung's store. \
+                         You'll get a message when it's back.\n<i>{}</i>",
+                        esc(&why)
+                    ),
+                    ApiEvent::Back(after) => {
+                        let m = after.as_secs() / 60;
+                        let took = if m >= 60 { format!("{} h {} min", m / 60, m % 60) } else { format!("{m} min") };
+                        format!("✅ Samsung's product API answers again, after {took}. /checkall patterns work again.")
+                    }
+                };
+                let mut to = self.cfg.admins.clone();
+                to.extend(self.db.approved().unwrap_or_default());
+                to.sort();
+                to.dedup();
+                for c in to {
+                    if let Err(e) = self.tg.send_message(c, &text, None).await {
+                        log::warn!("telling {c} about the product API: {e:#}");
+                    }
+                }
+            }
+        }
     }
 
     /// Remembers the found models with real images: /checkall patterns skip them
