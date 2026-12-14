@@ -14,6 +14,11 @@
 //!    product API Samsung's Settings app uses through SCPMAgent
 //!    (com.samsung.android.scpm), with a made-up device's token, and then as
 //!    one batched request for real codes.
+//! 5. When nothing above knows the model, the old way: the product API's default
+//!    product and its colour scan (all 676 two-letter codes), then the same colour
+//!    scan on the public store (every colour, revision and market of the model's
+//!    region, as HEAD requests), and last Samsung's placeholder for a model Samsung
+//!    told us about before (saved colours, the device finder).
 //!
 //! Full write-up: https://github.com/JeyKul/Samsung_Device_Image
 
@@ -62,6 +67,28 @@ const HD_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Browser-like: samsung.com serves its support pages to browsers
 const PAGE_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
+/// How long the product API is asked at most per request, and left alone after it failed
+const API_TIMEOUT: Duration = Duration::from_secs(10);
+const API_PAUSE: Duration = Duration::from_secs(30 * 60);
+
+/// Revision letters (the letter after the colour) the store colour scan tries
+const SCAN_REVISIONS: &str = "ABCDEF";
+/// HEAD requests the store colour scan has in flight at once
+const SCAN_PARALLEL: usize = 32;
+/// A store colour scan's result is kept this long (it is thousands of requests)
+const SCAN_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// Samsung's placeholder for products whose pictures are not ready: the product
+/// API's file "verification-1", one grey device for every model and colour. Since
+/// the product API stopped answering, the bot keeps its own copy, recovered from
+/// its earlier upload of it; path and size stay Samsung's, so the photo uploaded
+/// to Telegram then is found again.
+pub const PLACEHOLDER_FILE: &str = "/pki/v1/files/verification-1";
+pub const PLACEHOLDER_SIZE: u64 = 15714;
+/// SHA-256 of Samsung's file, as the watcher saved it (the copy differs a little)
+pub const PLACEHOLDER_SHA256: &str = "1526f2b45a7eb1a0ae949ce64efd302f3f43c02398f47f3c073dd83b5cdfdc87";
+const PLACEHOLDER_PNG: &[u8] = include_bytes!("../assets/placeholder.png");
+
 /// Colour key of a product without colour variants (Galaxy Book, SmartTag, TV, ...)
 pub const NO_COLOUR: &str = "00";
 /// How long a lookup is reused for /image (the watcher always asks fresh)
@@ -73,6 +100,13 @@ pub struct Image {
     /// A public store URL, or a product API path that needs the token
     pub download: String,
     pub public: bool,
+}
+
+impl Image {
+    /// Samsung's placeholder (our copy of it)
+    pub fn is_placeholder(&self) -> bool {
+        self.download == PLACEHOLDER_FILE
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +142,11 @@ pub struct Samsung {
     korea: Mutex<Option<(Instant, Vec<String>)>>,
     /// Full-resolution image per colour (its model code), None = there is none
     hd: Mutex<HashMap<String, (Instant, Option<String>)>>,
+    /// Store colour scans: model -> the retail codes found; one scan at a time
+    scans: Mutex<HashMap<String, (Instant, Vec<String>)>>,
+    scan_lock: Mutex<()>,
+    /// When the product API last failed: it is skipped for API_PAUSE after
+    api_failed: Mutex<Option<Instant>>,
 }
 
 fn ua(lib: &str, ver: &str) -> String {
@@ -329,6 +368,61 @@ fn gallery_image(html: &str, code: &str) -> Option<String> {
     None
 }
 
+/// Markets the store colour scan tries for a model: those of its region
+fn scan_markets(model: &str) -> &'static [&'static str] {
+    match storefronts(model).first().copied() {
+        Some("sec") => &["KOO"],
+        Some("cn") => &["CHC"],
+        Some("us") if model.ends_with('W') => &["XAC"],
+        Some("us") => &["XAA"],
+        _ => &["EUB", "INS"],
+    }
+}
+
+/// Every retail code the store colour scan asks for: each prefix of the model,
+/// a colour, a revision letter and a market. The colours are the ones written
+/// down for the model before, if any (a few dozen requests), else all 676 two-letter codes.
+fn scan_codes(model: &str, known: &[String]) -> Vec<String> {
+    let colours: Vec<String> = if known.is_empty() {
+        let letters = || (b'A'..=b'Z').map(|c| c as char);
+        letters().flat_map(|a| letters().map(move |b| format!("{a}{b}"))).collect()
+    } else {
+        known.to_vec()
+    };
+    let mut out = Vec::new();
+    for prefix in retail_prefixes(model).iter().filter(|p| !p.ends_with("U1")) {
+        for c in &colours {
+            for r in SCAN_REVISIONS.chars() {
+                for m in scan_markets(model) {
+                    out.push(format!("{prefix}{c}{r}{m}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Samsung's placeholder for every colour of these codes (one, if none), for a
+/// model Samsung told us about before
+fn placeholder(model: &str, saved: &[String], name: Option<&str>) -> Colours {
+    let product = |code: &str| Product {
+        model_code: code.to_string(),
+        marketing_name: name.unwrap_or(model).to_string(),
+        images: vec![Image { size: PLACEHOLDER_SIZE, download: PLACEHOLDER_FILE.to_string(), public: false }],
+        codes: vec![code.to_string()],
+    };
+    let mut c = Colours::new();
+    for code in saved {
+        if let Some(colour) = retail_colour(code) {
+            c.entry(colour).or_insert_with(|| product(code));
+        }
+    }
+    if c.is_empty() && name.is_some() {
+        c.insert(NO_COLOUR.to_string(), product(model));
+    }
+    c
+}
+
 fn market_rank(code: &str) -> usize {
     MARKETS.iter().position(|m| code.ends_with(m)).unwrap_or(MARKETS.len())
 }
@@ -341,6 +435,9 @@ impl Samsung {
             cache: Mutex::new(HashMap::new()),
             korea: Mutex::new(None),
             hd: Mutex::new(HashMap::new()),
+            scans: Mutex::new(HashMap::new()),
+            scan_lock: Mutex::new(()),
+            api_failed: Mutex::new(None),
         }
     }
 
@@ -433,10 +530,31 @@ impl Samsung {
         bail!("Samsung refused the token")
     }
 
+    /// A product API call. Since December 2026 it mostly fails (400, timeouts):
+    /// after a failure it is skipped for API_PAUSE, so lookups don't wait on it.
     async fn post(&self, path: &str, body: Value) -> Result<Value> {
-        let r = self.request(path, Some(&body)).await?;
+        if let Some(at) = *self.api_failed.lock().await {
+            if at.elapsed() < API_PAUSE {
+                bail!("product lookup skipped: the product API failed {} min ago", at.elapsed().as_secs() / 60);
+            }
+        }
+        let r = match tokio::time::timeout(API_TIMEOUT, self.request(path, Some(&body))).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                *self.api_failed.lock().await = Some(Instant::now());
+                return Err(e);
+            }
+            Err(_) => {
+                *self.api_failed.lock().await = Some(Instant::now());
+                bail!("product lookup failed: no answer in {}s", API_TIMEOUT.as_secs());
+            }
+        };
         if !r.status().is_success() {
             let st = r.status();
+            // a 403 refuses one call to device tokens (the colour scan), not the API
+            if st != reqwest::StatusCode::FORBIDDEN {
+                *self.api_failed.lock().await = Some(Instant::now());
+            }
             bail!("product lookup failed ({st}: {})", why(&r.text().await.unwrap_or_default()));
         }
         Ok(r.json().await?)
@@ -615,6 +733,81 @@ impl Samsung {
         )))
     }
 
+    /// The product API's colour scan: every colour it has images of. There is no
+    /// listing call, so all 676 two-letter codes are asked for, 100 per request.
+    /// Refused to device tokens since 4 December 2026 (403 "allowedScope: scpm.device").
+    async fn api_scan(&self, model: &str) -> Result<Colours> {
+        let codes: Vec<String> = (b'A'..=b'Z')
+            .flat_map(|a| (b'A'..=b'Z').map(move |b| format!("{}{}", a as char, b as char)))
+            .collect();
+        let requests = codes.chunks(100).map(|chunk| {
+            let pairs: Vec<Value> = chunk.iter().map(|c| json!({"modelName": model, "color": c})).collect();
+            self.post("/pki/v2/products/fetch-by-model-names-and-colors", json!({"modelNamesAndColors": pairs}))
+        });
+        let mut found = Colours::new();
+        for j in futures::future::try_join_all(requests).await? {
+            if let Some(obj) = j["products"][model].as_object() {
+                for (c, p) in obj {
+                    if let Some(p) = parse_product(p) {
+                        found.insert(c.clone(), p);
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The colour scan on the public store: which of the model's possible retail
+    /// codes (scan_codes: some 8000, or a few dozen for its known colours) the
+    /// store keeps, by HEAD requests. Kept a day, one scan at a time.
+    async fn store_scan(&self, model: &str, known: &[String]) -> Vec<String> {
+        use futures::StreamExt;
+        let _one = self.scan_lock.lock().await;
+        if let Some((at, codes)) = self.scans.lock().await.get(model) {
+            if at.elapsed() < SCAN_TTL {
+                return codes.clone();
+            }
+        }
+        let t = Instant::now();
+        let codes = scan_codes(model, known);
+        let tried = codes.len();
+        let results: Vec<(String, Option<bool>)> = futures::stream::iter(codes)
+            .map(|code| async move {
+                let url = format!("{STORE}{code}.json");
+                let mut answer = None;
+                for _ in 0..2 {
+                    match self.http.head(&url).header("User-Agent", PUBLIC_UA).send().await {
+                        Ok(r) if r.status().is_success() => answer = Some(true),
+                        Ok(r) if matches!(r.status().as_u16(), 403 | 404) => answer = Some(false),
+                        _ => continue,
+                    }
+                    break;
+                }
+                (code, answer)
+            })
+            .buffer_unordered(SCAN_PARALLEL)
+            .collect()
+            .await;
+        let failed = results.iter().filter(|(_, a)| a.is_none()).count();
+        let mut found: Vec<String> = results.into_iter().filter(|(_, a)| *a == Some(true)).map(|(c, _)| c).collect();
+        found.sort();
+        log::info!(
+            "store colour scan {model}: {} of {tried} codes in {:.1}s{}",
+            found.len(),
+            t.elapsed().as_secs_f32(),
+            if failed > 0 { format!(", {failed} unanswered") } else { String::new() }
+        );
+        // a scan Samsung half answered is not kept
+        if !found.is_empty() || failed * 20 < tried {
+            let mut scans = self.scans.lock().await;
+            if scans.len() > 500 {
+                scans.clear();
+            }
+            scans.insert(model.to_string(), (Instant::now(), found.clone()));
+        }
+        found
+    }
+
     /// The model's default product (no colour variants known), through the product API
     async fn default_colour(&self, model: &str) -> Result<Colours> {
         let j = self.post("/pki/v2/products/fetch", json!({"modelNames": [model]})).await?;
@@ -720,8 +913,9 @@ impl Samsung {
     }
 
     /// `saved`: product codes of colours seen before, kept for colours a
-    /// storefront no longer lists.
-    async fn lookup(&self, model: &str, saved: &[String]) -> Result<Colours> {
+    /// storefront no longer lists; `name`: the marketing name Samsung gave the
+    /// model before (device finder). Either lets the placeholder stand in.
+    async fn lookup(&self, model: &str, saved: &[String], name: Option<&str>) -> Result<Colours> {
         if !model.starts_with("SM-") {
             // Galaxy Book, SmartTag, TV, appliance: one full product code, one colour
             if let Some((c, p)) = self.store_product(model).await? {
@@ -754,18 +948,63 @@ impl Samsung {
             return Ok(found);
         }
         // no retail code anywhere yet (an unreleased model): its default product
-        if let Some((c, p)) = self.store_product(base).await? {
-            return Ok(Colours::from([(c, p)]));
+        match self.store_product(base).await {
+            Ok(Some((c, p))) => return Ok(Colours::from([(c, p)])),
+            Ok(None) => {}
+            Err(e) => log::debug!("store {base}: {e:#}"),
         }
-        let c = self.default_colour(base).await?;
-        if !c.is_empty() || base == model {
+        // the old way: the product API's default product, then its colour scan
+        let mut api_error = None;
+        match self.default_colour(base).await {
+            Ok(c) if !c.is_empty() => {
+                match self.api_scan(base).await {
+                    Ok(all) if !all.is_empty() => return Ok(all),
+                    Ok(_) => {}
+                    Err(e) => log::debug!("product API colour scan {base}: {e:#}"),
+                }
+                return Ok(c);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::debug!("product API {base}: {e:#}");
+                api_error = Some(e);
+            }
+        }
+        // the colour scan again, on the public store: only the colours written down
+        // for the model (saved), all of them for a model never seen
+        let mut known: Vec<String> = codes.iter().filter_map(|c| retail_colour(c)).collect();
+        known.sort();
+        known.dedup();
+        let scanned: Vec<String> = self.store_scan(base, &known).await.into_iter().filter(|c| !codes.contains(c)).collect();
+        if !scanned.is_empty() {
+            let mut all = scanned;
+            all.extend(codes.iter().cloned());
+            let found = self.resolve(&all, model).await;
+            if !found.is_empty() {
+                return Ok(found);
+            }
+        }
+        // a model Samsung told us about before, with nothing to show now: its placeholder
+        let c = placeholder(base, saved, name);
+        if !c.is_empty() {
+            log::info!("{model}: Samsung's placeholder ({} colours)", c.len());
             return Ok(c);
         }
-        self.by_code(model).await
+        if base != model {
+            if let Ok(c) = self.by_code(model).await {
+                if !c.is_empty() {
+                    return Ok(c);
+                }
+            }
+        }
+        match api_error {
+            Some(e) => Err(e),
+            None => Ok(Colours::new()),
+        }
     }
 
-    /// Colours of a model; `fresh` skips the cache (the watcher); `saved` as for lookup
-    pub async fn colours(&self, model: &str, fresh: bool, saved: &[String]) -> Result<Colours> {
+    /// Colours of a model; `fresh` skips the cache (the watcher); `saved`, `name` as for lookup
+    pub async fn colours(&self, model: &str, fresh: bool, saved: &[String], name: Option<&str>) -> Result<Colours> {
         if !fresh {
             if let Some((at, c)) = self.cache.lock().await.get(model) {
                 if at.elapsed() < LOOKUP_TTL {
@@ -773,7 +1012,7 @@ impl Samsung {
                 }
             }
         }
-        let c = self.lookup(model, saved).await?;
+        let c = self.lookup(model, saved, name).await?;
         let mut cache = self.cache.lock().await;
         if cache.len() > 500 {
             cache.clear();
@@ -870,6 +1109,9 @@ impl Samsung {
 
     /// An image file (PNG): from the public store, or from the product API with the token
     pub async fn download(&self, image: &Image) -> Result<Vec<u8>> {
+        if image.is_placeholder() {
+            return Ok(PLACEHOLDER_PNG.to_vec());
+        }
         let r = if image.public {
             if !image.download.starts_with("https://resources.samsungosp.com/") {
                 bail!("Samsung's product store pointed somewhere else");
@@ -926,12 +1168,55 @@ mod tests {
     }
 
     #[test]
+    fn fallbacks() {
+        let codes = scan_codes("SM-S958B", &[]);
+        assert_eq!(codes.len(), 676 * SCAN_REVISIONS.len() * 2);
+        assert!(codes.contains(&"SM-S958BZKAEUB".to_string()));
+        let few = scan_codes("SM-S958B", &["LI".to_string(), "ZK".to_string()]);
+        assert_eq!(few.len(), 2 * SCAN_REVISIONS.len() * 2);
+        assert!(few.contains(&"SM-S958BLIAEUB".to_string()) && few.contains(&"SM-S958BZKFINS".to_string()));
+        assert_eq!(scan_codes("SM-X310", &[]).len(), 2 * 676 * SCAN_REVISIONS.len() * 2); // SM-X310 and SM-X310N
+        assert!(scan_codes("SM-S928U1", &[]).iter().all(|c| c.starts_with("SM-S928U") && c.ends_with("XAA") && c.len() == 14));
+        assert_eq!(scan_markets("SM-S958N"), &["KOO"]);
+
+        let saved = ["SM-S958NZKAKOC".to_string(), "SM-S958NLIAKOC".to_string()];
+        let c = placeholder("SM-S958B", &saved, Some("Galaxy S27 Ultra"));
+        assert_eq!(c.keys().collect::<Vec<_>>(), ["LI", "ZK"]);
+        assert_eq!(c["ZK"].marketing_name, "Galaxy S27 Ultra");
+        assert!(c["ZK"].largest().unwrap().is_placeholder());
+        assert!(looks_generic(&c.values().map(|p| p.largest().unwrap().size).collect::<Vec<_>>()));
+        assert_eq!(placeholder("SM-S958B", &[], Some("Galaxy S27 Ultra")).keys().collect::<Vec<_>>(), [NO_COLOUR]);
+        assert!(placeholder("SM-S958B", &[], None).is_empty());
+        assert!(PLACEHOLDER_PNG.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
     fn storefront_choice() {
         assert_eq!(storefronts("SM-S9280"), &["cn", "hk"]);
         assert_eq!(storefronts("SM-S928N"), &["sec"]);
         assert_eq!(storefronts("SM-S928U1"), &["us"]);
         assert_eq!(storefronts("SM-T970"), &["uk", "de", "in"]);
         assert_eq!(storefronts("SM-R930"), &["uk", "de", "in"]);
+    }
+
+    /// The fallbacks for an unreleased model: cargo test live_fallback -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live_fallback() {
+        let _ = env_logger::builder().is_test(true).format_timestamp_millis().try_init();
+        let s = Samsung::new();
+        let saved: Vec<String> = ["LI", "ZB", "ZK", "ZV", "ZW"].iter().map(|c| format!("SM-S958N{c}AKOC")).collect();
+        let t = std::time::Instant::now();
+        let c = s.lookup("SM-S958B", &saved, Some("Galaxy S27 Ultra")).await.unwrap();
+        println!("SM-S958B {:?} {:?}", t.elapsed(), c.iter().map(|(k, p)| format!("{k}:{}:{}", p.model_code, p.largest().unwrap().download)).collect::<Vec<_>>());
+        assert!(c.values().all(|p| p.largest().unwrap().is_placeholder()));
+        let png = s.download(c["ZK"].largest().unwrap()).await.unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        // a model with real images in the store but nothing saved: the full colour scan
+        let t = std::time::Instant::now();
+        let found = s.store_scan("SM-S948B", &[]).await;
+        println!("SM-S948B scan {:?} {found:?}", t.elapsed());
+        assert!(found.contains(&"SM-S948BZKDEUB".to_string()));
     }
 
     /// Asks Samsung: cargo test -- --ignored --nocapture
@@ -941,7 +1226,7 @@ mod tests {
         let s = Samsung::new();
         for m in ["SM-S928B", "SM-T970", "SM-S928N", "SM-S9280", "SM-S928U1", "SM-R930", "SM-S918BZKWXSP", "EI-T5600BBEGEU", "RF23A9771SR/AA", "NP750XQA", "NP960XFG", "NP750XFG-KA1US", "NP960XGK-KG1US", "SM-S958B"] {
             let t = std::time::Instant::now();
-            let c = match s.lookup(m, &[]).await {
+            let c = match s.lookup(m, &[], None).await {
                 Ok(c) => c,
                 Err(e) => {
                     println!("{m} {:?} {e:#}", t.elapsed());
@@ -952,12 +1237,12 @@ mod tests {
             println!("{m} {:?} {list:?}", t.elapsed());
         }
         for m in ["SM-S938B", "SM-A566B", "SM-T970", "SM-R960"] {
-            let c = s.lookup(m, &[]).await.unwrap();
+            let c = s.lookup(m, &[], None).await.unwrap();
             for (k, p) in &c {
                 println!("{m} {k} hd: {:?}", s.hd_url(p).await);
             }
         }
-        let c = s.lookup("SM-T970", &[]).await.unwrap();
+        let c = s.lookup("SM-T970", &[], None).await.unwrap();
         let png = s.download(c.values().next().unwrap().largest().unwrap()).await.unwrap();
         assert!(png.starts_with(b"\x89PNG"));
     }

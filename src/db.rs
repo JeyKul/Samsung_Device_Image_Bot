@@ -159,6 +159,11 @@ impl Db {
         Ok(self.conn().query_row("SELECT 1 FROM known WHERE model = ?1", params![model], |_| Ok(())).optional()?.is_some())
     }
 
+    /// The marketing name the device finder saw a model under
+    pub fn known_name(&self, model: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT name FROM known WHERE model = ?1", params![model], |r| r.get(0)).optional()?)
+    }
+
     pub fn add_known(&self, model: &str, name: &str) -> Result<()> {
         self.conn().execute("INSERT OR IGNORE INTO known (model, name) VALUES (?1, ?2)", params![model, name])?;
         Ok(())

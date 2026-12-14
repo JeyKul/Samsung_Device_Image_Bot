@@ -1,7 +1,7 @@
 //! Commands, colour buttons and the daily watcher
 
 use crate::db::{Db, State};
-use crate::samsung::{colour_in_code, looks_generic, pick, valid_model, Colours, Samsung, NO_COLOUR};
+use crate::samsung::{colour_in_code, looks_generic, pick, valid_model, Colours, Samsung, NO_COLOUR, PLACEHOLDER_SHA256};
 use crate::telegram::{esc, Telegram};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -618,7 +618,9 @@ impl Bot {
             .map(|(_, code)| code)
             .filter(|code| !code.is_empty())
             .collect();
-        let colours = self.samsung.colours(model, fresh, &saved).await?;
+        // with either, Samsung's placeholder stands in when Samsung shows nothing
+        let name = self.db.known_name(base).unwrap_or_default();
+        let colours = self.samsung.colours(model, fresh, &saved, name.as_deref()).await?;
         for (colour, p) in &colours {
             if colour != NO_COLOUR && model.starts_with("SM-") {
                 if let Err(e) = self.db.save_colour(base, colour, &p.model_code) {
@@ -725,6 +727,11 @@ impl Bot {
         let mut state = State::new();
         for (colour, p) in colours {
             if let Some(img) = p.largest() {
+                if img.is_placeholder() {
+                    // our copy of Samsung's placeholder counts as Samsung's file
+                    state.insert(colour.clone(), (PLACEHOLDER_SHA256.to_string(), img.size));
+                    continue;
+                }
                 let png = self.samsung.download(img).await?;
                 state.insert(colour.clone(), (hex::encode(Sha256::digest(&png)), png.len() as u64));
             }
