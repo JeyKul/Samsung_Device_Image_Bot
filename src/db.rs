@@ -31,7 +31,10 @@ impl Db {
                  model TEXT NOT NULL, colour TEXT NOT NULL, product_code TEXT NOT NULL DEFAULT '',
                  seen INTEGER NOT NULL DEFAULT (unixepoch()), PRIMARY KEY (model, colour));
              INSERT OR IGNORE INTO colours (model, colour) SELECT model, colour FROM state;
-             CREATE TABLE IF NOT EXISTS chats (chat_id INTEGER PRIMARY KEY, seen INTEGER NOT NULL DEFAULT (unixepoch()));",
+             CREATE TABLE IF NOT EXISTS chats (chat_id INTEGER PRIMARY KEY, seen INTEGER NOT NULL DEFAULT (unixepoch()));
+             CREATE TABLE IF NOT EXISTS usernames (
+                 username TEXT PRIMARY KEY, user_id INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT (unixepoch()));
+             CREATE TABLE IF NOT EXISTS pending_allow (username TEXT PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));",
         )?;
         Ok(Db(Mutex::new(c)))
     }
@@ -116,6 +119,53 @@ impl Db {
         c.execute("DELETE FROM subscribers WHERE chat_id = ?1", params![chat])?;
         c.execute("DELETE FROM state WHERE model NOT IN (SELECT model FROM watches)", [])?;
         Ok(n > 0)
+    }
+
+    /// A Telegram user the bot heard from: remembers their @username (Telegram
+    /// can't look one up), and allows them if an admin did /allow @username
+    /// before they came. true if they were allowed just now.
+    pub fn note_user(&self, user: i64, username: &str) -> Result<bool> {
+        let name = username.to_lowercase();
+        let c = self.conn();
+        c.execute(
+            "INSERT INTO usernames (username, user_id) VALUES (?1, ?2) \
+             ON CONFLICT (username) DO UPDATE SET user_id = ?2, seen = unixepoch()",
+            params![name, user],
+        )?;
+        if c.execute("DELETE FROM pending_allow WHERE username = ?1", params![name])? == 0 {
+            return Ok(false);
+        }
+        Ok(c.execute("INSERT OR IGNORE INTO allowed (chat_id) VALUES (?1)", params![user])? > 0)
+    }
+
+    pub fn user_by_name(&self, username: &str) -> Result<Option<i64>> {
+        let name = username.to_lowercase();
+        Ok(self.conn().query_row("SELECT user_id FROM usernames WHERE username = ?1", params![name], |r| r.get(0)).optional()?)
+    }
+
+    /// The user's last seen @username
+    pub fn name_of(&self, user: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT username FROM usernames WHERE user_id = ?1 ORDER BY seen DESC LIMIT 1", params![user], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Allow @username when they first write to the bot; true if newly added
+    pub fn pend(&self, username: &str) -> Result<bool> {
+        Ok(self.conn().execute("INSERT OR IGNORE INTO pending_allow (username) VALUES (?1)", params![username.to_lowercase()])? > 0)
+    }
+
+    /// true if it was pending
+    pub fn unpend(&self, username: &str) -> Result<bool> {
+        Ok(self.conn().execute("DELETE FROM pending_allow WHERE username = ?1", params![username.to_lowercase()])? > 0)
+    }
+
+    pub fn pending(&self) -> Result<Vec<String>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT username FROM pending_allow ORDER BY added")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     pub fn allowed(&self) -> Result<Vec<i64>> {
@@ -244,5 +294,33 @@ impl Db {
         let mut st = c.prepare("SELECT colour, product_code FROM colours WHERE model = ?1 ORDER BY colour")?;
         let rows = st.query_map(params![model], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Db;
+
+    #[test]
+    fn allow_by_username() {
+        let db = Db::open(":memory:").unwrap();
+        // someone who wrote before: found by name, any case
+        assert!(!db.note_user(11, "Alice").unwrap());
+        assert_eq!(db.user_by_name("alice").unwrap(), Some(11));
+        assert_eq!(db.name_of(11).unwrap().as_deref(), Some("alice"));
+        assert!(!db.is_allowed(11).unwrap());
+        // allowed by name before first contact: let in when they write
+        assert!(db.pend("@Bob".trim_start_matches('@')).unwrap());
+        assert!(!db.pend("bob").unwrap());
+        assert_eq!(db.pending().unwrap(), vec!["bob"]);
+        assert!(db.note_user(22, "BOB").unwrap());
+        assert!(db.is_allowed(22).unwrap());
+        assert!(db.pending().unwrap().is_empty());
+        assert!(!db.note_user(22, "bob").unwrap());
+        // taken back before they came
+        db.pend("carol").unwrap();
+        assert!(db.unpend("Carol").unwrap());
+        assert!(!db.note_user(33, "carol").unwrap());
+        assert!(!db.is_allowed(33).unwrap());
     }
 }

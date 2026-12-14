@@ -68,15 +68,18 @@ Admins (`ADMIN_USER_IDS`) also have:
 
 | Command | |
 |---|---|
-| `/allow 123456789` | let a user or group use the bot (in a group: `/allow` alone) |
-| `/disallow 123456789` | take that back, with its watches |
-| `/users` | who is allowed |
+| `/allow @username` or `/allow 123456789` | let a user or group use the bot (in a group: `/allow` alone) |
+| `/disallow @username` or `/disallow 123456789` | take that back, with its watches |
+| `/users` | who is allowed, and who is let in on first contact |
 | `/checkall` | run the daily check now |
 | `/discover` | run the device finder now |
 | `/stats` | watch counts, last check |
 | `/broadcast text` | send a message (HTML) to everyone who has used the bot (`/start`, a command, a button or an inline search) and to every watching, subscribed or allowed chat; you get it first, so broken HTML stops it there |
 
 Someone who isn't allowed gets their ID from the bot, to send to an admin.
+Telegram doesn't tell bots who a @username is, so the bot remembers the
+usernames of everyone who writes to it: `/allow @username` works at once for
+them, and anyone else is let in the first time they write to the bot.
 
 ## Set up
 

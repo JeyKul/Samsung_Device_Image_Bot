@@ -102,8 +102,8 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 const ADMIN_HELP: &str = "\n\n<b>Admin</b>\n\
-/allow <code>ID</code> – let a user or group use the bot (in a group: /allow alone)\n\
-/disallow <code>ID</code> – take that back (its watches go too)\n\
+/allow <code>@username</code> or <code>ID</code> – let a user or group use the bot (in a group: /allow alone)\n\
+/disallow <code>@username</code> or <code>ID</code> – take that back (its watches go too)\n\
 /users – who is allowed\n\
 /checkall – run the daily check now\n\
 /discover – look for new devices now\n\
@@ -123,11 +123,39 @@ impl Bot {
         self.cfg.admins.contains(&user)
     }
 
+    /// Remembers who sent an update by @username, for /allow @username; lets in
+    /// someone an admin allowed by name before they first wrote
+    async fn note_sender(&self, u: &Value) {
+        let from = ["message", "callback_query", "inline_query", "chosen_inline_result"]
+            .iter()
+            .find_map(|k| u.get(*k))
+            .map(|x| &x["from"]);
+        let Some(from) = from else { return };
+        let (Some(id), Some(name)) = (from["id"].as_i64(), from["username"].as_str()) else { return };
+        match self.db.note_user(id, name) {
+            Ok(true) => {
+                log::info!("allowed @{name} ({id}): first contact after /allow @{name}");
+                let _ = self.tg.send_message(id, "You can use this bot now. /help lists what it does.", None).await;
+            }
+            Ok(false) => {}
+            Err(e) => log::warn!("recording @{name}: {e:#}"),
+        }
+    }
+
+    /// "123456789" or "@name" as shown to admins: both, where the name is known
+    fn who(&self, id: i64) -> String {
+        match self.db.name_of(id).ok().flatten() {
+            Some(n) => format!("<code>{id}</code> (@{})", esc(&n)),
+            None => format!("<code>{id}</code>"),
+        }
+    }
+
     fn may_use(&self, chat: i64, user: i64) -> bool {
         self.cfg.public || self.is_admin(user) || self.db.is_allowed(chat).unwrap_or(false)
     }
 
     pub async fn handle(self: &Arc<Self>, u: Value) -> Result<()> {
+        self.note_sender(&u).await;
         // in a channel the bot is an admin of, posts are messages without a sender
         if let Some(m) = u.get("message").or_else(|| u.get("channel_post")) {
             self.on_message(m).await
@@ -282,30 +310,82 @@ impl Bot {
                 self.tg.send_message(chat, &text, None).await
             }
             "allow" | "disallow" => {
-                let id = match args.split_whitespace().next() {
-                    Some(a) => match a.parse::<i64>() {
+                const USAGE: &str = "Usage: <code>/allow @username</code>, <code>/allow 123456789</code> (a user or group ID), or /allow alone in a group";
+                let allow = cmd == "allow";
+                // a user picked from the mention list who has no @username comes as a text_mention
+                let mentioned = m["entities"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|e| e["type"] == "text_mention")
+                    .and_then(|e| e["user"]["id"].as_i64());
+                let arg = args.split_whitespace().next();
+                let id = match (mentioned, arg) {
+                    (Some(id), _) => id,
+                    (None, None) if !private => chat,
+                    (None, None) => return self.tg.send_message(chat, USAGE, None).await,
+                    (None, Some(a)) => match a.parse::<i64>() {
                         Ok(id) => id,
-                        Err(_) => return self.tg.send_message(chat, "Usage: <code>/allow 123456789</code> (a user or group ID)", None).await,
+                        Err(_) => {
+                            let name = a.trim_start_matches('@');
+                            let valid = (4..=32).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                            if !valid {
+                                return self.tg.send_message(chat, USAGE, None).await;
+                            }
+                            // someone who wrote to the bot, else a public group or channel
+                            let found = match self.db.user_by_name(name)? {
+                                Some(id) => Some(id),
+                                None => self.tg.chat_id(&format!("@{name}")).await.ok(),
+                            };
+                            match found {
+                                Some(id) => id,
+                                None if allow => {
+                                    let text = if self.db.pend(name)? {
+                                        format!("@{} hasn't written to the bot yet, and Telegram doesn't tell bots who a username is. They get in as soon as they send it anything (/start).", esc(name))
+                                    } else {
+                                        format!("@{} is already waiting to be let in on first contact.", esc(name))
+                                    };
+                                    return self.tg.send_message(chat, &text, None).await;
+                                }
+                                None => {
+                                    let text = if self.db.unpend(name)? {
+                                        format!("@{} won't be let in on first contact.", esc(name))
+                                    } else {
+                                        format!("The bot doesn't know @{}. Use their ID.", esc(name))
+                                    };
+                                    return self.tg.send_message(chat, &text, None).await;
+                                }
+                            }
+                        }
                     },
-                    None if !private => chat,
-                    None => return self.tg.send_message(chat, "Usage: <code>/allow 123456789</code> (a user or group ID)", None).await,
                 };
-                let text = if cmd == "allow" {
-                    if self.db.allow(id)? { format!("Allowed <code>{id}</code>.") } else { format!("<code>{id}</code> was already allowed.") }
+                if let Some(n) = self.db.name_of(id)? {
+                    self.db.unpend(&n)?;
+                }
+                let who = self.who(id);
+                let text = if allow {
+                    if self.db.allow(id)? { format!("Allowed {who}.") } else { format!("{who} was already allowed.") }
                 } else if self.db.disallow(id)? {
-                    format!("Removed <code>{id}</code> and its watches.")
+                    format!("Removed {who} and its watches.")
                 } else {
-                    format!("<code>{id}</code> wasn't allowed.")
+                    format!("{who} wasn't allowed.")
                 };
                 self.tg.send_message(chat, &text, None).await
             }
             "users" => {
                 let ids = self.db.allowed()?;
-                let text = if ids.is_empty() {
-                    "Only admins can use the bot. Add someone with <code>/allow ID</code>.".to_string()
+                let pending = self.db.pending()?;
+                let mut text = if ids.is_empty() {
+                    "Only admins can use the bot. Add someone with <code>/allow @username</code> or <code>/allow ID</code>.".to_string()
                 } else {
-                    format!("Allowed:\n{}", ids.iter().map(|i| format!("<code>{i}</code>")).collect::<Vec<_>>().join("\n"))
+                    format!("Allowed:\n{}", ids.iter().map(|&i| self.who(i)).collect::<Vec<_>>().join("\n"))
                 };
+                if !pending.is_empty() {
+                    text += &format!(
+                        "\n\nLet in when they first write:\n{}",
+                        pending.iter().map(|n| format!("@{}", esc(n))).collect::<Vec<_>>().join("\n")
+                    );
+                }
                 self.tg.send_message(chat, &text, None).await
             }
             "checkall" => {
