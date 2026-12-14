@@ -29,6 +29,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
+/// Model codes per product API request. Samsung answers 400 to a request of 30
+/// or more codes of which only a few exist (seen December 2026), which is what
+/// the device finder's guesses look like; 29 and fewer always pass.
+const API_BATCH: usize = 25;
 const APP_ID: &str = "o5xg4fkos4"; // SCPMAgent's Samsung Cloud app id
 const APP_VERSION: &str = "9.0.09.2"; // SCPMAgent 9.0.09.2 (Dec 2026); stale versions get a 400 at the PKI gateway
 const CORE_SDK: &str = "1.2.1003";
@@ -799,10 +803,10 @@ impl Samsung {
         Ok(p.and_then(|p| parse_product(p).map(|pr| Colours::from([(colour_of(p), pr)]))).unwrap_or_default())
     }
 
-    /// Which of these model numbers Samsung knows (up to 100): model -> marketing name
+    /// Which of these model numbers Samsung knows (API_BATCH per request): model -> marketing name
     pub async fn known(&self, models: &[String]) -> Result<BTreeMap<String, String>> {
         let mut out = BTreeMap::new();
-        for chunk in models.chunks(100) {
+        for chunk in models.chunks(API_BATCH) {
             // codes Samsung doesn't know are left out of the answer
             let j = self.post("/pki/v1/products/fetch", json!({"modelCodes": chunk})).await?;
             for p in j["products"].as_array().into_iter().flatten() {
@@ -814,10 +818,10 @@ impl Samsung {
         Ok(out)
     }
 
-    /// The products with these full product codes (100 per request), by colour, through the product API
+    /// The products with these full product codes (API_BATCH per request), by colour, through the product API
     async fn by_codes(&self, codes: &[String]) -> Result<Colours> {
         let mut found = Colours::new();
-        for chunk in codes.chunks(100) {
+        for chunk in codes.chunks(API_BATCH) {
             let j = self.post("/pki/v1/products/fetch", json!({"modelCodes": chunk})).await?;
             for p in j["products"].as_array().into_iter().flatten() {
                 if let Some(pr) = parse_product(p) {

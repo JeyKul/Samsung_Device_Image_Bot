@@ -863,7 +863,7 @@ impl Bot {
     }
 
     /// The device finder: asks Samsung about every model number the patterns
-    /// stand for (one request per 100) and posts the ones it newly knows. A
+    /// stand for (25 per request) and posts the ones it newly knows. A
     /// pattern's first run only records what exists, watching models that
     /// still show a placeholder. Returns how many new devices were found.
     pub async fn discover(&self) -> Result<usize> {
