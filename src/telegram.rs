@@ -156,6 +156,12 @@ impl Telegram {
     }
 
     /// A message's id, to delete it later ("please wait")
+    /// Replaces a message's text (HTML)
+    pub async fn edit_message(&self, chat: i64, message: i64, text: &str) -> Result<()> {
+        self.call("editMessageText", json!({"chat_id": chat, "message_id": message, "text": text, "parse_mode": "HTML"})).await?;
+        Ok(())
+    }
+
     pub async fn send_message_id(&self, chat: i64, text: &str) -> Result<i64> {
         let r = self.call("sendMessage", json!({"chat_id": chat, "text": text, "parse_mode": "HTML"})).await?;
         r["message_id"].as_i64().ok_or_else(|| anyhow::anyhow!("sendMessage: no message_id"))

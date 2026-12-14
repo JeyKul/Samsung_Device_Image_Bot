@@ -145,6 +145,14 @@ pub struct Found {
     pub images: FoundImages,
 }
 
+/// How far a find_progress is: requests done of total, and what it found so far
+#[derive(Clone, Debug, Default)]
+pub struct FindProgress {
+    pub done: usize,
+    pub total: usize,
+    pub found: BTreeMap<String, Found>,
+}
+
 /// What a found model's default product shows
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FoundImages {
@@ -947,7 +955,15 @@ impl Samsung {
     /// Which of these model numbers Samsung knows, with what its default product
     /// shows: API_BATCH codes per request, FIND_PARALLEL requests at a time
     pub async fn find(&self, models: &[String]) -> Result<BTreeMap<String, Found>> {
+        self.find_progress(models, None).await
+    }
+
+    /// find, keeping `progress` up to date as it goes (for a live message)
+    pub async fn find_progress(&self, models: &[String], progress: Option<&std::sync::Mutex<FindProgress>>) -> Result<BTreeMap<String, Found>> {
         let mut out = BTreeMap::new();
+        if let Some(p) = progress {
+            p.lock().unwrap_or_else(|e| e.into_inner()).total = models.len().div_ceil(API_BATCH);
+        }
         for (n, chunk) in models.chunks(API_BATCH).enumerate() {
             if n > 0 {
                 tokio::time::sleep(FIND_GAP).await;
@@ -969,6 +985,11 @@ impl Samsung {
                         },
                     },
                 );
+            }
+            if let Some(p) = progress {
+                let mut p = p.lock().unwrap_or_else(|e| e.into_inner());
+                p.done = n + 1;
+                p.found = out.clone();
             }
         }
         Ok(out)

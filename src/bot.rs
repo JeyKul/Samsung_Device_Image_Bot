@@ -1,7 +1,7 @@
 //! Commands, colour buttons and the daily watcher
 
 use crate::db::{Db, Role, State};
-use crate::samsung::{colour_in_code, looks_generic, ApiEvent, Found, FoundImages, pick, valid_model, Colours, Samsung, NO_COLOUR, PLACEHOLDER_SHA256};
+use crate::samsung::{colour_in_code, looks_generic, ApiEvent, FindProgress, Found, FoundImages, pick, valid_model, Colours, Samsung, NO_COLOUR, PLACEHOLDER_SHA256};
 use crate::telegram::{esc, Telegram};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -50,6 +50,9 @@ pub struct Bot {
 
 /// One /checkall result button press per user per this
 const BUTTON_GAP: Duration = Duration::from_secs(15);
+
+/// How often a pattern search's live message is updated
+const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
 /// One /checkall per this, for approved users (Samsung's rate limit)
 const CHECKALL_GAP: Duration = Duration::from_secs(120);
@@ -1184,7 +1187,24 @@ impl Bot {
         };
         let wait = self.tg.send_message_id(chat, &format!("🔎 Asking Samsung about {} model numbers ({shown})…", codes.len())).await.ok();
         let t = std::time::Instant::now();
-        let found = self.samsung.find(&codes).await;
+        // the wait message shows how far it is and what it found, every PROGRESS_EVERY
+        let progress = std::sync::Mutex::new(FindProgress::default());
+        let mut search = std::pin::pin!(self.samsung.find_progress(&codes, Some(&progress)));
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY);
+        let found = loop {
+            tokio::select! {
+                r = &mut search => break r,
+                _ = tick.tick() => {
+                    if let Some(w) = wait {
+                        let snapshot = progress.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let text = progress_text(&shown, &snapshot, t.elapsed(), &skip_line);
+                        if let Err(e) = self.tg.edit_message(chat, w, &text).await {
+                            log::debug!("progress message: {e:#}");
+                        }
+                    }
+                }
+            }
+        };
         if let Some(w) = wait {
             let _ = self.tg.delete_message(chat, w).await;
         }
@@ -1464,6 +1484,50 @@ fn pattern_codes(pattern: &str) -> std::result::Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The live message of a /checkall pattern search: a bar, the time left, and
+/// the devices found so far, placeholders (the unreleased ones) first
+fn progress_text(shown: &str, p: &FindProgress, elapsed: Duration, skip_line: &str) -> String {
+    let total = p.total.max(1);
+    let filled = p.done * 10 / total;
+    let bar = format!("{}{}", "▓".repeat(filled), "░".repeat(10 - filled));
+    let left = if p.done == 0 {
+        String::new()
+    } else {
+        let secs = elapsed.as_secs_f32() / p.done as f32 * (total - p.done) as f32;
+        if secs >= 60.0 { format!(" · about {} min {} s left", secs as u64 / 60, secs as u64 % 60) } else { format!(" · about {} s left", secs as u64 + 1) }
+    };
+    let names = |want: FoundImages| {
+        let mut v: Vec<String> = Vec::new();
+        for f in p.found.values().filter(|f| f.images == want) {
+            if !v.contains(&f.name) {
+                v.push(f.name.clone());
+            }
+        }
+        v
+    };
+    let (placeholder, real) = (names(FoundImages::Placeholder), names(FoundImages::Real));
+    let mut text = format!(
+        "🔎 <b>{shown}</b>: {} of {} requests\n{bar} {}%{left}{skip_line}\n",
+        p.done,
+        p.total,
+        p.done * 100 / total
+    );
+    if placeholder.is_empty() && real.is_empty() {
+        text += "\nNothing found yet…";
+    }
+    let cut = |v: &[String]| {
+        let s = short_names(v);
+        if s.len() > 1500 { format!("{}…", &s[..s.floor_char_boundary(1500)]) } else { s }
+    };
+    if !placeholder.is_empty() {
+        text += &format!("\n🫥 <b>{} not released yet:</b> {}", placeholder.len(), esc(&cut(&placeholder)));
+    }
+    if !real.is_empty() {
+        text += &format!("\n🖼 {} with real images: {}", real.len(), esc(&cut(&real)));
+    }
+    text
+}
+
 /// "Galaxy S27, +, Pro, Ultra": a name that extends the one before it shows only what it adds
 fn short_names(names: &[String]) -> String {
     let mut out: Vec<&str> = Vec::new();
@@ -1503,6 +1567,20 @@ mod pattern_tests {
         assert!(pattern_codes("SM-S958B; rm").is_err());
         assert_eq!(pattern_codes("SM-S958B extra").unwrap(), vec!["SM-S958B"]);
         assert!(pattern_codes("<b>").is_err());
+    }
+
+    #[test]
+    fn progress() {
+        use crate::samsung::{FindProgress, Found, FoundImages};
+        let mut p = FindProgress { done: 120, total: 280, ..Default::default() };
+        for (m, n, i) in [("SM-S952B", "Galaxy S27", FoundImages::Placeholder), ("SM-S956B", "Galaxy S27+", FoundImages::Placeholder),
+                          ("SM-S958B", "Galaxy S27 Ultra", FoundImages::Placeholder), ("SM-S908B", "Galaxy S22 Ultra", FoundImages::Real)] {
+            p.found.insert(m.to_string(), Found { name: n.to_string(), images: i });
+        }
+        let t = super::progress_text("SM-SXXXX", &p, std::time::Duration::from_secs(80), "");
+        println!("{t}");
+        assert!(t.contains("120 of 280") && t.contains("▓▓▓▓░░░░░░ 42%") && t.contains("1 min 46 s left"));
+        assert!(t.contains("3 not released yet:</b> Galaxy S27, +, Ultra") && t.contains("1 with real images: Galaxy S22 Ultra"));
     }
 
     #[test]
