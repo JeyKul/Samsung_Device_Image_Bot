@@ -7,6 +7,31 @@ use std::sync::Mutex;
 
 pub struct Db(Mutex<Connection>);
 
+/// What an admin can give a user by @username before the bot knows them
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Role {
+    /// may use the bot when it is private
+    Allow,
+    /// admin commands except /allow and /approve
+    Approve,
+}
+
+impl Role {
+    fn table(self) -> &'static str {
+        match self {
+            Role::Allow => "allowed",
+            Role::Approve => "approved",
+        }
+    }
+
+    fn pending_table(self) -> &'static str {
+        match self {
+            Role::Allow => "pending_allow",
+            Role::Approve => "pending_approve",
+        }
+    }
+}
+
 /// What the watcher last saw of a model: colour -> (SHA-256 of the 330x330 image, its size)
 pub type State = BTreeMap<String, (String, u64)>;
 
@@ -34,7 +59,9 @@ impl Db {
              CREATE TABLE IF NOT EXISTS chats (chat_id INTEGER PRIMARY KEY, seen INTEGER NOT NULL DEFAULT (unixepoch()));
              CREATE TABLE IF NOT EXISTS usernames (
                  username TEXT PRIMARY KEY, user_id INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT (unixepoch()));
-             CREATE TABLE IF NOT EXISTS pending_allow (username TEXT PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));",
+             CREATE TABLE IF NOT EXISTS pending_allow (username TEXT PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));
+             CREATE TABLE IF NOT EXISTS approved (user_id INTEGER PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));
+             CREATE TABLE IF NOT EXISTS pending_approve (username TEXT PRIMARY KEY, added INTEGER NOT NULL DEFAULT (unixepoch()));",
         )?;
         Ok(Db(Mutex::new(c)))
     }
@@ -122,9 +149,9 @@ impl Db {
     }
 
     /// A Telegram user the bot heard from: remembers their @username (Telegram
-    /// can't look one up), and allows them if an admin did /allow @username
-    /// before they came. true if they were allowed just now.
-    pub fn note_user(&self, user: i64, username: &str) -> Result<bool> {
+    /// can't look one up), and grants what an admin gave that @username before
+    /// they came (/allow, /approve). Returns what was granted just now.
+    pub fn note_user(&self, user: i64, username: &str) -> Result<Vec<Role>> {
         let name = username.to_lowercase();
         let c = self.conn();
         c.execute(
@@ -132,10 +159,37 @@ impl Db {
              ON CONFLICT (username) DO UPDATE SET user_id = ?2, seen = unixepoch()",
             params![name, user],
         )?;
-        if c.execute("DELETE FROM pending_allow WHERE username = ?1", params![name])? == 0 {
-            return Ok(false);
+        let mut granted = Vec::new();
+        for role in [Role::Allow, Role::Approve] {
+            if c.execute(&format!("DELETE FROM {} WHERE username = ?1", role.pending_table()), params![name])? > 0
+                && c.execute(&format!("INSERT OR IGNORE INTO {} VALUES (?1, unixepoch())", role.table()), params![user])? > 0
+            {
+                granted.push(role);
+            }
         }
-        Ok(c.execute("INSERT OR IGNORE INTO allowed (chat_id) VALUES (?1)", params![user])? > 0)
+        Ok(granted)
+    }
+
+    /// Approved users: admin commands except /allow and /approve
+    pub fn is_approved(&self, user: i64) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT 1 FROM approved WHERE user_id = ?1", params![user], |_| Ok(())).optional()?.is_some())
+    }
+
+    /// true if newly approved
+    pub fn approve(&self, user: i64) -> Result<bool> {
+        Ok(self.conn().execute("INSERT OR IGNORE INTO approved (user_id) VALUES (?1)", params![user])? > 0)
+    }
+
+    /// true if it was approved
+    pub fn unapprove(&self, user: i64) -> Result<bool> {
+        Ok(self.conn().execute("DELETE FROM approved WHERE user_id = ?1", params![user])? > 0)
+    }
+
+    pub fn approved(&self) -> Result<Vec<i64>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT user_id FROM approved ORDER BY added")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     pub fn user_by_name(&self, username: &str) -> Result<Option<i64>> {
@@ -151,19 +205,21 @@ impl Db {
             .optional()?)
     }
 
-    /// Allow @username when they first write to the bot; true if newly added
-    pub fn pend(&self, username: &str) -> Result<bool> {
-        Ok(self.conn().execute("INSERT OR IGNORE INTO pending_allow (username) VALUES (?1)", params![username.to_lowercase()])? > 0)
+    /// Grant @username the role when they first write to the bot; true if newly added
+    pub fn pend(&self, role: Role, username: &str) -> Result<bool> {
+        let sql = format!("INSERT OR IGNORE INTO {} (username) VALUES (?1)", role.pending_table());
+        Ok(self.conn().execute(&sql, params![username.to_lowercase()])? > 0)
     }
 
     /// true if it was pending
-    pub fn unpend(&self, username: &str) -> Result<bool> {
-        Ok(self.conn().execute("DELETE FROM pending_allow WHERE username = ?1", params![username.to_lowercase()])? > 0)
+    pub fn unpend(&self, role: Role, username: &str) -> Result<bool> {
+        let sql = format!("DELETE FROM {} WHERE username = ?1", role.pending_table());
+        Ok(self.conn().execute(&sql, params![username.to_lowercase()])? > 0)
     }
 
-    pub fn pending(&self) -> Result<Vec<String>> {
+    pub fn pending(&self, role: Role) -> Result<Vec<String>> {
         let c = self.conn();
-        let mut st = c.prepare("SELECT username FROM pending_allow ORDER BY added")?;
+        let mut st = c.prepare(&format!("SELECT username FROM {} ORDER BY added", role.pending_table()))?;
         let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -299,28 +355,36 @@ impl Db {
 
 #[cfg(test)]
 mod tests {
-    use super::Db;
+    use super::{Db, Role};
 
     #[test]
     fn allow_by_username() {
         let db = Db::open(":memory:").unwrap();
         // someone who wrote before: found by name, any case
-        assert!(!db.note_user(11, "Alice").unwrap());
+        assert!(db.note_user(11, "Alice").unwrap().is_empty());
         assert_eq!(db.user_by_name("alice").unwrap(), Some(11));
         assert_eq!(db.name_of(11).unwrap().as_deref(), Some("alice"));
         assert!(!db.is_allowed(11).unwrap());
         // allowed by name before first contact: let in when they write
-        assert!(db.pend("@Bob".trim_start_matches('@')).unwrap());
-        assert!(!db.pend("bob").unwrap());
-        assert_eq!(db.pending().unwrap(), vec!["bob"]);
-        assert!(db.note_user(22, "BOB").unwrap());
+        assert!(db.pend(Role::Allow, "Bob").unwrap());
+        assert!(!db.pend(Role::Allow, "bob").unwrap());
+        assert_eq!(db.pending(Role::Allow).unwrap(), vec!["bob"]);
+        assert_eq!(db.note_user(22, "BOB").unwrap(), vec![Role::Allow]);
         assert!(db.is_allowed(22).unwrap());
-        assert!(db.pending().unwrap().is_empty());
-        assert!(!db.note_user(22, "bob").unwrap());
+        assert!(db.pending(Role::Allow).unwrap().is_empty());
+        assert!(db.note_user(22, "bob").unwrap().is_empty());
         // taken back before they came
-        db.pend("carol").unwrap();
-        assert!(db.unpend("Carol").unwrap());
-        assert!(!db.note_user(33, "carol").unwrap());
+        db.pend(Role::Allow, "carol").unwrap();
+        assert!(db.unpend(Role::Allow, "Carol").unwrap());
+        assert!(db.note_user(33, "carol").unwrap().is_empty());
         assert!(!db.is_allowed(33).unwrap());
+        // approved by name: both roles on first contact
+        db.pend(Role::Allow, "dave").unwrap();
+        db.pend(Role::Approve, "dave").unwrap();
+        assert_eq!(db.note_user(44, "dave").unwrap(), vec![Role::Allow, Role::Approve]);
+        assert!(db.is_approved(44).unwrap() && db.is_allowed(44).unwrap());
+        assert_eq!(db.approved().unwrap(), vec![44]);
+        assert!(db.unapprove(44).unwrap());
+        assert!(!db.is_approved(44).unwrap());
     }
 }

@@ -64,14 +64,17 @@ Books, SmartTags, TVs and appliances: the full product code from the label or
 box (`NP960XFG-KA1US`, `EI-T5600BBEGEU`, `RF23A9771SR/AA`); a Galaxy Book also
 by its bare model number (`NP750XQA`).
 
-Admins (`ADMIN_USER_IDS`) also have:
+Admins (`ADMIN_USER_IDS`) also have these. Users they `/approve` get all of them but `/allow`, `/disallow`, `/approve` and `/unapprove`:
 
 | Command | |
 |---|---|
 | `/allow @username` or `/allow 123456789` | let a user or group use the bot (in reply to someone's message, or to one of theirs forwarded to the bot: that person; in a group: `/allow` alone) |
 | `/disallow @username` or `/disallow 123456789` | take that back, with its watches |
-| `/users` | who is allowed, and who is let in on first contact |
+| `/approve @username` or `/approve 123456789` | give a user the commands below (or in reply to their message); they also may use a private bot |
+| `/unapprove @username` or `/unapprove 123456789` | take that back |
+| `/users` | who is allowed and approved, and who gets that on first contact |
 | `/checkall` | run the daily check now |
+| `/checkall SM-S95xx` | which model numbers of a pattern Samsung knows, by name (Galaxy S27, +, Pro, Ultra), and whether each has real images or still Samsung's placeholder, with a button per device. `x` is any digit; an `x` right after the three-digit number is any usual variant (B, U, U1, N, 0, W, E); up to 10,000 numbers (`SM-Sxxxx`: 7000, about 25 s) |
 | `/discover` | run the device finder now |
 | `/stats` | watch counts, last check |
 | `/broadcast text` | send a message (HTML) to everyone who has used the bot (`/start`, a command, a button or an inline search) and to every watching, subscribed or allowed chat; you get it first, so broken HTML stops it there |

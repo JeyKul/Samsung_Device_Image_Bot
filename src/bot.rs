@@ -1,7 +1,7 @@
 //! Commands, colour buttons and the daily watcher
 
-use crate::db::{Db, State};
-use crate::samsung::{colour_in_code, looks_generic, pick, valid_model, Colours, Samsung, NO_COLOUR, PLACEHOLDER_SHA256};
+use crate::db::{Db, Role, State};
+use crate::samsung::{colour_in_code, looks_generic, FoundImages, pick, valid_model, Colours, Samsung, NO_COLOUR, PLACEHOLDER_SHA256};
 use crate::telegram::{esc, Telegram};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -101,14 +101,37 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-const ADMIN_HELP: &str = "\n\n<b>Admin</b>\n\
-/allow <code>@username</code> or <code>ID</code> – let a user or group use the bot (in a group: /allow alone)\n\
-/disallow <code>@username</code> or <code>ID</code> – take that back (its watches go too)\n\
-/users – who is allowed\n\
+/// For admins and approved users
+const STAFF_HELP: &str = "\n\n<b>Admin</b>\n\
 /checkall – run the daily check now\n\
+/checkall <code>SM-S95xB</code> – which of these model numbers Samsung knows, and whether it has real images yet \
+(<code>x</code> = any digit; a last <code>x</code> after the number = the usual variants B, U, U1, N, 0, W, E)\n\
 /discover – look for new devices now\n\
 /stats – watch counts\n\
+/users – who is allowed and approved\n\
 /broadcast <code>text</code> – send a message (HTML) to every chat and user of the bot; you get it first as a test";
+
+/// For admins only (ADMIN_USER_IDS)
+const OWNER_HELP: &str = "\n\
+/allow <code>@username</code> or <code>ID</code> – let a user or group use the bot (or in reply to their message; in a group: /allow alone)\n\
+/disallow <code>@username</code> or <code>ID</code> – take that back (its watches go too)\n\
+/approve <code>@username</code> or <code>ID</code> – give a user the commands above (or in reply to their message)\n\
+/unapprove <code>@username</code> or <code>ID</code> – take that back";
+
+/// The usual variants of a Galaxy model number, for a last x in /checkall
+const VARIANTS: [&str; 7] = ["B", "U", "U1", "N", "0", "W", "E"];
+/// The most model numbers one /checkall pattern may stand for
+const PATTERN_MAX: usize = 10_000;
+
+/// Who an /allow, /approve, ... is about
+enum Target {
+    Id(i64),
+    /// an @username the bot hasn't seen and Telegram doesn't resolve
+    Unknown(String),
+    /// a reply to a message whose sender can't be told
+    Unclear,
+    Usage,
+}
 
 fn unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -133,11 +156,16 @@ impl Bot {
         let Some(from) = from else { return };
         let (Some(id), Some(name)) = (from["id"].as_i64(), from["username"].as_str()) else { return };
         match self.db.note_user(id, name) {
-            Ok(true) => {
-                log::info!("allowed @{name} ({id}): first contact after /allow @{name}");
-                let _ = self.tg.send_message(id, "You can use this bot now. /help lists what it does.", None).await;
+            Ok(granted) if granted.is_empty() => {}
+            Ok(granted) => {
+                log::info!("@{name} ({id}): first contact, granted {granted:?}");
+                let text = if granted.contains(&Role::Approve) {
+                    "You're approved on this bot: you can use it and its admin commands now. /help lists them."
+                } else {
+                    "You can use this bot now. /help lists what it does."
+                };
+                let _ = self.tg.send_message(id, text, None).await;
             }
-            Ok(false) => {}
             Err(e) => log::warn!("recording @{name}: {e:#}"),
         }
     }
@@ -150,8 +178,62 @@ impl Bot {
         }
     }
 
+    /// Admins and approved users: the admin commands but /allow and /approve
+    fn is_staff(&self, user: i64) -> bool {
+        self.is_admin(user) || self.db.is_approved(user).unwrap_or(false)
+    }
+
     fn may_use(&self, chat: i64, user: i64) -> bool {
-        self.cfg.public || self.is_admin(user) || self.db.is_allowed(chat).unwrap_or(false)
+        self.cfg.public || self.is_staff(user) || self.db.is_allowed(chat).unwrap_or(false)
+    }
+
+    /// Who /allow, /disallow, /approve or /unapprove means: a user picked from
+    /// the mention list, an @username or ID, the sender of the message replied
+    /// to (or of a message forwarded here), or else the group itself
+    async fn target(&self, m: &Value, args: &str, user: i64, group_default: Option<i64>) -> Result<Target> {
+        // a user without an @username comes as a text_mention
+        let mentioned = m["entities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["type"] == "text_mention")
+            .and_then(|e| e["user"]["id"].as_i64());
+        if let Some(id) = mentioned {
+            return Ok(Target::Id(id));
+        }
+        if let Some(a) = args.split_whitespace().next() {
+            if let Ok(id) = a.parse::<i64>() {
+                return Ok(Target::Id(id));
+            }
+            let name = a.trim_start_matches('@');
+            let valid = (4..=32).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !valid {
+                return Ok(Target::Usage);
+            }
+            // someone who wrote to the bot, else a public group or channel
+            if let Some(id) = self.db.user_by_name(name)? {
+                return Ok(Target::Id(id));
+            }
+            return Ok(match self.tg.chat_id(&format!("@{name}")).await {
+                Ok(id) => Target::Id(id),
+                Err(_) => Target::Unknown(name.to_string()),
+            });
+        }
+        // in a forum group every message "replies" to its topic's first one: not a reply
+        if let Some(r) = m.get("reply_to_message").filter(|r| r.get("forum_topic_created").is_none()) {
+            let origin = &r["forward_origin"];
+            let sender = if origin.is_object() { &origin["sender_user"] } else { &r["from"] };
+            return Ok(match sender["id"].as_i64().filter(|&id| sender["is_bot"] != true && id != user) {
+                Some(id) => {
+                    if let Some(name) = sender["username"].as_str() {
+                        let _ = self.db.note_user(id, name);
+                    }
+                    Target::Id(id)
+                }
+                None => Target::Unclear,
+            });
+        }
+        Ok(group_default.map_or(Target::Usage, Target::Id))
     }
 
     pub async fn handle(self: &Arc<Self>, u: Value) -> Result<()> {
@@ -206,10 +288,15 @@ impl Bot {
             log::warn!("recording chat {chat}: {e:#}");
         }
         let admin = self.is_admin(user);
+        let staff = admin || self.is_staff(user);
         let model_arg = || args.split_whitespace().next().unwrap_or("").to_uppercase();
         match cmd.as_str() {
             "start" | "help" => {
-                let text = if admin { format!("{HELP}{ADMIN_HELP}") } else { HELP.to_string() };
+                let text = match (admin, staff) {
+                    (true, _) => format!("{HELP}{STAFF_HELP}{OWNER_HELP}"),
+                    (false, true) => format!("{HELP}{STAFF_HELP}"),
+                    _ => HELP.to_string(),
+                };
                 self.tg.send_message(chat, &text, None).await
             }
             "image" | "i" => {
@@ -257,7 +344,8 @@ impl Bot {
                 }
                 Ok(())
             }
-            "allow" | "disallow" | "users" | "checkall" | "discover" | "stats" | "broadcast" if !admin => Ok(()),
+            "allow" | "disallow" | "approve" | "unapprove" if !admin => Ok(()),
+            "users" | "checkall" | "discover" | "stats" | "broadcast" if !staff => Ok(()),
             "broadcast" => {
                 if args.is_empty() {
                     return self.tg.send_message(chat, "Usage: <code>/broadcast text</code> (HTML, new lines kept)", None).await;
@@ -309,103 +397,82 @@ impl Bot {
                 };
                 self.tg.send_message(chat, &text, None).await
             }
-            "allow" | "disallow" => {
-                const USAGE: &str = "Usage: <code>/allow @username</code>, <code>/allow 123456789</code> (a user or group ID), /allow in reply to someone's message (or to a message of theirs forwarded here), or /allow alone in a group";
-                let allow = cmd == "allow";
-                // a user picked from the mention list who has no @username comes as a text_mention
-                let mentioned = m["entities"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|e| e["type"] == "text_mention")
-                    .and_then(|e| e["user"]["id"].as_i64());
-                // in reply to someone: the sender, or who wrote a forwarded message
-                // (unless they hide that); not a bot, not the admin themselves
-                // (in a forum group every message "replies" to its topic's first one: not a reply)
-                let reply = m.get("reply_to_message").filter(|r| r.get("forum_topic_created").is_none());
-                let replied = reply.and_then(|r| {
-                    let origin = &r["forward_origin"];
-                    let sender = if origin.is_object() { &origin["sender_user"] } else { &r["from"] };
-                    let id = sender["id"].as_i64().filter(|&id| sender["is_bot"] != true && id != user)?;
-                    if let Some(name) = sender["username"].as_str() {
-                        let _ = self.db.note_user(id, name);
+            "allow" | "disallow" | "approve" | "unapprove" => {
+                let role = if cmd.contains("allow") { Role::Allow } else { Role::Approve };
+                let grant = cmd == "allow" || cmd == "approve";
+                let usage = format!(
+                    "Usage: <code>/{cmd} @username</code>, <code>/{cmd} 123456789</code>, or /{cmd} in reply to someone's message (or to a message of theirs forwarded here){}",
+                    if role == Role::Allow { ", or /allow alone in a group (a group ID works too)" } else { "" }
+                );
+                let group_default = (role == Role::Allow && !private).then_some(chat);
+                let id = match self.target(m, &args, user, group_default).await? {
+                    Target::Id(id) => id,
+                    Target::Usage => return self.tg.send_message(chat, &usage, None).await,
+                    Target::Unclear => {
+                        let text = format!("Can't tell whose message that is (a bot, you, or a forward that hides its sender). Use <code>/{cmd} @username</code> or their ID.");
+                        return self.tg.send_message(chat, &text, None).await;
                     }
-                    Some(id)
-                });
-                let arg = args.split_whitespace().next();
-                let id = match (mentioned, arg) {
-                    (Some(id), _) => id,
-                    (None, None) if replied.is_some() => replied.unwrap(),
-                    (None, None) if reply.is_some() => {
-                        let text = "Can't tell whose message that is (a bot, you, or a forward that hides its sender). Use <code>/allow @username</code> or their ID.";
-                        return self.tg.send_message(chat, text, None).await;
+                    Target::Unknown(name) => {
+                        let n = esc(&name);
+                        let text = match (grant, role) {
+                            (true, _) if !self.db.pend(role, &name)? => format!("@{n} is already waiting for that on first contact."),
+                            (true, Role::Allow) => format!("@{n} hasn't written to the bot yet, and Telegram doesn't tell bots who a username is. They get in as soon as they send it anything (/start)."),
+                            (true, Role::Approve) => format!("@{n} hasn't written to the bot yet, and Telegram doesn't tell bots who a username is. They're approved as soon as they send it anything (/start)."),
+                            (false, _) if self.db.unpend(role, &name)? => format!("Cancelled: @{n} won't get that on first contact."),
+                            (false, _) => format!("The bot doesn't know @{n}. Use their ID."),
+                        };
+                        return self.tg.send_message(chat, &text, None).await;
                     }
-                    (None, None) if !private => chat,
-                    (None, None) => return self.tg.send_message(chat, USAGE, None).await,
-                    (None, Some(a)) => match a.parse::<i64>() {
-                        Ok(id) => id,
-                        Err(_) => {
-                            let name = a.trim_start_matches('@');
-                            let valid = (4..=32).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                            if !valid {
-                                return self.tg.send_message(chat, USAGE, None).await;
-                            }
-                            // someone who wrote to the bot, else a public group or channel
-                            let found = match self.db.user_by_name(name)? {
-                                Some(id) => Some(id),
-                                None => self.tg.chat_id(&format!("@{name}")).await.ok(),
-                            };
-                            match found {
-                                Some(id) => id,
-                                None if allow => {
-                                    let text = if self.db.pend(name)? {
-                                        format!("@{} hasn't written to the bot yet, and Telegram doesn't tell bots who a username is. They get in as soon as they send it anything (/start).", esc(name))
-                                    } else {
-                                        format!("@{} is already waiting to be let in on first contact.", esc(name))
-                                    };
-                                    return self.tg.send_message(chat, &text, None).await;
-                                }
-                                None => {
-                                    let text = if self.db.unpend(name)? {
-                                        format!("@{} won't be let in on first contact.", esc(name))
-                                    } else {
-                                        format!("The bot doesn't know @{}. Use their ID.", esc(name))
-                                    };
-                                    return self.tg.send_message(chat, &text, None).await;
-                                }
-                            }
-                        }
-                    },
                 };
+                if role == Role::Approve && id < 0 {
+                    return self.tg.send_message(chat, "Only people can be approved, not groups or channels.", None).await;
+                }
                 if let Some(n) = self.db.name_of(id)? {
-                    self.db.unpend(&n)?;
+                    self.db.unpend(role, &n)?;
                 }
                 let who = self.who(id);
-                let text = if allow {
-                    if self.db.allow(id)? { format!("Allowed {who}.") } else { format!("{who} was already allowed.") }
-                } else if self.db.disallow(id)? {
-                    format!("Removed {who} and its watches.")
-                } else {
-                    format!("{who} wasn't allowed.")
+                let text = match (role, grant) {
+                    (Role::Allow, true) if self.db.allow(id)? => format!("Allowed {who}."),
+                    (Role::Allow, true) => format!("{who} was already allowed."),
+                    (Role::Allow, false) if self.db.disallow(id)? => format!("Removed {who} and its watches."),
+                    (Role::Allow, false) => format!("{who} wasn't allowed."),
+                    (Role::Approve, true) if self.is_admin(id) => format!("{who} is an admin already."),
+                    (Role::Approve, true) if self.db.approve(id)? => {
+                        let _ = self.tg.send_message(id, "You're approved on this bot: /help lists the admin commands you can use now.", None).await;
+                        format!("Approved {who}: they can use /checkall, /discover, /stats, /users and /broadcast.")
+                    }
+                    (Role::Approve, true) => format!("{who} was already approved."),
+                    (Role::Approve, false) if self.db.unapprove(id)? => format!("{who} is no longer approved."),
+                    (Role::Approve, false) => format!("{who} wasn't approved."),
                 };
                 self.tg.send_message(chat, &text, None).await
             }
             "users" => {
                 let ids = self.db.allowed()?;
-                let pending = self.db.pending()?;
+                let pending = self.db.pending(Role::Allow)?;
                 let mut text = if ids.is_empty() {
                     "Only admins can use the bot. Add someone with <code>/allow @username</code> or <code>/allow ID</code>.".to_string()
                 } else {
                     format!("Allowed:\n{}", ids.iter().map(|&i| self.who(i)).collect::<Vec<_>>().join("\n"))
                 };
+                if self.cfg.public {
+                    text += "\n(PUBLIC is on: everyone may use the bot anyway.)";
+                }
+                let names = |v: Vec<String>| v.iter().map(|n| format!("@{}", esc(n))).collect::<Vec<_>>().join("\n");
                 if !pending.is_empty() {
-                    text += &format!(
-                        "\n\nLet in when they first write:\n{}",
-                        pending.iter().map(|n| format!("@{}", esc(n))).collect::<Vec<_>>().join("\n")
-                    );
+                    text += &format!("\n\nLet in when they first write:\n{}", names(pending));
+                }
+                let approved = self.db.approved()?;
+                if !approved.is_empty() {
+                    text += &format!("\n\nApproved:\n{}", approved.iter().map(|&i| self.who(i)).collect::<Vec<_>>().join("\n"));
+                }
+                let pending = self.db.pending(Role::Approve)?;
+                if !pending.is_empty() {
+                    text += &format!("\n\nApproved when they first write:\n{}", names(pending));
                 }
                 self.tg.send_message(chat, &text, None).await
             }
+            "checkall" if !args.is_empty() => self.check_pattern(chat, &args).await,
             "checkall" => {
                 let models = self.db.all_watched()?;
                 self.tg.send_message(chat, &format!("Checking {} models…", models.len()), None).await?;
@@ -462,6 +529,12 @@ impl Bot {
                     }
                 }
                 Ok(())
+            }
+            // a model from a /checkall pattern search: its images as a new message
+            "i" => {
+                self.tg.answer_callback(id, Some("⏳ Please wait, getting the images…")).await?;
+                let _ = self.tg.chat_action(chat, "upload_photo").await;
+                self.show(chat, model, None, None).await
             }
             "w" => {
                 self.tg.answer_callback(id, Some("Watching")).await?;
@@ -948,6 +1021,90 @@ impl Bot {
         self.tg.send_album(chat, photos, &caption).await
     }
 
+    /// /checkall PATTERN: which of the model numbers it stands for Samsung knows,
+    /// by name, and whether each shows real images or Samsung's placeholder
+    async fn check_pattern(&self, chat: i64, pattern: &str) -> Result<()> {
+        let codes = match pattern_codes(pattern) {
+            Ok(c) => c,
+            Err(e) => return self.tg.send_message(chat, &e, None).await,
+        };
+        let shown = esc(&pattern.split_whitespace().next().unwrap_or("").to_uppercase());
+        let wait = self.tg.send_message_id(chat, &format!("🔎 Asking Samsung about {} model numbers ({shown})…", codes.len())).await.ok();
+        let t = std::time::Instant::now();
+        let found = self.samsung.find(&codes).await;
+        if let Some(w) = wait {
+            let _ = self.tg.delete_message(chat, w).await;
+        }
+        let found = match found {
+            Ok(f) => f,
+            Err(e) => return self.tg.send_message(chat, &format!("Samsung didn't answer: {}", esc(&format!("{e:#}"))), None).await,
+        };
+        let took = format!("{} model numbers checked in {:.0} s", codes.len(), t.elapsed().as_secs_f32());
+        if found.is_empty() {
+            return self.tg.send_message(chat, &format!("🔎 <b>{shown}</b>: Samsung knows none of them.\n<i>{took}</i>"), None).await;
+        }
+        // one line per marketing name, in model number order
+        let mut groups: Vec<(String, Vec<(String, FoundImages)>)> = Vec::new();
+        for (model, f) in &found {
+            match groups.iter_mut().find(|(n, _)| *n == f.name) {
+                Some((_, v)) => v.push((model.clone(), f.images)),
+                None => groups.push((f.name.clone(), vec![(model.clone(), f.images)])),
+            }
+        }
+        let status = |v: &[(String, FoundImages)]| {
+            if v.iter().any(|(_, i)| *i == FoundImages::Real) {
+                FoundImages::Real
+            } else if v.iter().any(|(_, i)| *i == FoundImages::Placeholder) {
+                FoundImages::Placeholder
+            } else {
+                FoundImages::None
+            }
+        };
+        let count = |want: FoundImages| groups.iter().filter(|(_, v)| status(v) == want).count();
+        let (real, placeholder) = (count(FoundImages::Real), count(FoundImages::Placeholder));
+        let names: Vec<String> = groups.iter().map(|(n, _)| n.clone()).collect();
+        let mut text = format!(
+            "🔎 <b>{shown}</b>\nFound {}: <b>{}</b>\n{}",
+            groups.len(),
+            esc(&short_names(&names)),
+            match (real, placeholder) {
+                (_, 0) => "🖼 all with real images".to_string(),
+                (0, _) => "🫥 all still Samsung's placeholder: not released yet".to_string(),
+                (r, p) => format!("🖼 {r} with real images · 🫥 {p} still the placeholder"),
+            }
+        );
+        let mut lines = Vec::new();
+        for (name, v) in &groups {
+            let icon = match status(v) {
+                FoundImages::Real => "🖼",
+                FoundImages::Placeholder => "🫥",
+                FoundImages::None => "▫️",
+            };
+            let codes = v.iter().map(|(m, _)| format!("<code>{}</code>", esc(m))).collect::<Vec<_>>().join(" ");
+            lines.push(format!("{icon} <b>{}</b> {codes}", esc(name)));
+        }
+        let footer = format!("\n\n🖼 real images · 🫥 placeholder · ▫️ none\n<i>{took}</i>");
+        // a button per name opens its images (Telegram allows 100; 30 is plenty)
+        let buttons: Vec<Value> = groups
+            .iter()
+            .take(30)
+            .map(|(name, v)| json!({"text": format!("📷 {}", name.trim_start_matches("Galaxy ")), "callback_data": format!("i:{}", v[0].0)}))
+            .collect();
+        let markup = json!({"inline_keyboard": buttons.chunks(2).map(|r| r.to_vec()).collect::<Vec<_>>()});
+        // Telegram's limit is 4096 characters a message
+        text += "\n";
+        for line in lines {
+            if text.len() + line.len() + footer.len() > 3900 {
+                self.tg.send_message(chat, &text, None).await?;
+                text = String::new();
+            }
+            text += "\n";
+            text += &line;
+        }
+        text += &footer;
+        self.tg.send_message(chat, &text, Some(markup)).await
+    }
+
     /// Model numbers a pattern stands for: each ? (or #) is any digit 0-9
     fn expand(pattern: &str) -> Vec<String> {
         let mut out = vec![String::new()];
@@ -1113,5 +1270,89 @@ mod tests {
         .concat();
         let out = super::png_with_credit(png.clone());
         assert!(out.len() > png.len());
+    }
+}
+
+/// The model numbers a /checkall pattern stands for. In a Galaxy number (SM-)
+/// after its series letter, x, ? and # are any digit, and an x right after the
+/// three-digit number is any of the usual VARIANTS (SM-S95xx: SM-S950B ... SM-S959E).
+/// Elsewhere (NP960XFG, EI-T5600) only ? and # are, as X is part of such codes.
+fn pattern_codes(pattern: &str) -> std::result::Result<Vec<String>, String> {
+    const USAGE: &str = "Usage: <code>/checkall SM-S95xB</code>: <code>x</code> is any digit, and a last <code>x</code> after the number \
+                         any of the usual variants (B, U, U1, N, 0, W, E): <code>/checkall SM-S9xxx</code>. Up to 10,000 model numbers.";
+    let p = pattern.split_whitespace().next().unwrap_or("");
+    if p.is_empty() || p.len() > 24 || !p.chars().all(|c| c.is_ascii_alphanumeric() || "-/?#".contains(c)) {
+        return Err(USAGE.to_string());
+    }
+    let galaxy = p.len() > 4 && p[..3].eq_ignore_ascii_case("SM-");
+    let wild = |i: usize, c: char| c == '?' || c == '#' || (galaxy && i >= 4 && c.eq_ignore_ascii_case(&'x'));
+    let chars: Vec<char> = p.chars().collect();
+    // SM-S95xx: the number is three characters after the series letter, then the variant
+    let variant_at = (galaxy && chars.len() == 8 && wild(7, chars[7]) && chars[4..7].iter().enumerate().all(|(k, c)| c.is_ascii_digit() || wild(k + 4, *c)))
+        .then_some(7);
+    let mut out = vec![String::new()];
+    for (i, &c) in chars.iter().enumerate() {
+        let options: Vec<String> = if Some(i) == variant_at {
+            VARIANTS.iter().map(|v| v.to_string()).collect()
+        } else if wild(i, c) {
+            (0..10).map(|d| d.to_string()).collect()
+        } else {
+            vec![c.to_ascii_uppercase().to_string()]
+        };
+        if out.len() * options.len() > PATTERN_MAX {
+            return Err(format!("That's more than {PATTERN_MAX} model numbers; narrow it down. {USAGE}"));
+        }
+        out = out.iter().flat_map(|s| options.iter().map(move |o| format!("{s}{o}"))).collect();
+    }
+    Ok(out)
+}
+
+/// "Galaxy S27, +, Pro, Ultra": a name that extends the one before it shows only what it adds
+fn short_names(names: &[String]) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut base: Option<&str> = None;
+    for n in names {
+        match base {
+            Some(b) if n.len() > b.len() && n.starts_with(b) => out.push(n[b.len()..].trim()),
+            _ => {
+                out.push(n);
+                base = Some(n);
+            }
+        }
+    }
+    out.join(", ")
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::{pattern_codes, short_names};
+
+    #[test]
+    fn patterns() {
+        let c = pattern_codes("SM-S95xB").unwrap();
+        assert_eq!(c.len(), 10);
+        assert_eq!(c[8], "SM-S958B");
+        let c = pattern_codes("sm-s95xx").unwrap();
+        assert_eq!(c.len(), 70);
+        assert!(c.contains(&"SM-S958U1".to_string()) && c.contains(&"SM-S9500".to_string()));
+        // the series letter is never a wildcard
+        let c = pattern_codes("SM-X91x").unwrap();
+        assert_eq!(c.len(), 10);
+        assert_eq!(c[6], "SM-X916");
+        assert_eq!(pattern_codes("SM-Sxxxx").unwrap().len(), 7000);
+        assert!(pattern_codes("SM-Sxxxxx").is_err());
+        // X is part of other codes
+        assert_eq!(pattern_codes("NP960XF#-KA1US").unwrap().len(), 10);
+        assert!(pattern_codes("SM-S958B; rm").is_err());
+        assert_eq!(pattern_codes("SM-S958B extra").unwrap(), vec!["SM-S958B"]);
+        assert!(pattern_codes("<b>").is_err());
+    }
+
+    #[test]
+    fn names() {
+        let n = |v: &[&str]| short_names(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(n(&["Galaxy S27", "Galaxy S27+", "Galaxy S27 Pro", "Galaxy S27 Ultra"]), "Galaxy S27, +, Pro, Ultra");
+        assert_eq!(n(&["Galaxy S26", "Galaxy S26 Ultra", "Galaxy S27", "Galaxy S27+"]), "Galaxy S26, Ultra, Galaxy S27, +");
+        assert_eq!(n(&["Galaxy S27 Ultra", "Galaxy S27"]), "Galaxy S27 Ultra, Galaxy S27");
     }
 }

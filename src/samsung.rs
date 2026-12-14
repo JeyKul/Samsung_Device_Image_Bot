@@ -33,6 +33,8 @@ use tokio::sync::Mutex;
 /// or more codes of which only a few exist (seen December 2026), which is what
 /// the device finder's guesses look like; 29 and fewer always pass.
 const API_BATCH: usize = 25;
+/// Product API requests at a time in a pattern search
+const FIND_PARALLEL: usize = 4;
 const APP_ID: &str = "o5xg4fkos4"; // SCPMAgent's Samsung Cloud app id
 const APP_VERSION: &str = "9.0.09.2"; // SCPMAgent 9.0.09.2 (Dec 2026); stale versions get a 400 at the PKI gateway
 const CORE_SDK: &str = "1.2.1003";
@@ -129,6 +131,22 @@ impl Product {
     pub fn largest(&self) -> Option<&Image> {
         self.images.iter().max_by_key(|i| i.size)
     }
+}
+
+/// A model number the product API knows (Samsung::find)
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub name: String,
+    pub images: FoundImages,
+}
+
+/// What a found model's default product shows
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FoundImages {
+    Real,
+    /// Samsung's "about to be released" image
+    Placeholder,
+    None,
 }
 
 /// colour code -> product
@@ -805,14 +823,36 @@ impl Samsung {
 
     /// Which of these model numbers Samsung knows (API_BATCH per request): model -> marketing name
     pub async fn known(&self, models: &[String]) -> Result<BTreeMap<String, String>> {
+        Ok(self.find(models).await?.into_iter().map(|(m, f)| (m, f.name)).collect())
+    }
+
+    /// Which of these model numbers Samsung knows, with what its default product
+    /// shows: API_BATCH codes per request, FIND_PARALLEL requests at a time
+    pub async fn find(&self, models: &[String]) -> Result<BTreeMap<String, Found>> {
+        use futures::StreamExt;
+        let bodies: Vec<Value> = models.chunks(API_BATCH).map(|chunk| json!({"modelCodes": chunk})).collect();
+        let answers: Vec<Result<Value>> = futures::stream::iter(bodies)
+            .map(|body| self.post("/pki/v1/products/fetch", body))
+            .buffered(FIND_PARALLEL)
+            .collect()
+            .await;
         let mut out = BTreeMap::new();
-        for chunk in models.chunks(API_BATCH) {
+        for j in answers {
             // codes Samsung doesn't know are left out of the answer
-            let j = self.post("/pki/v1/products/fetch", json!({"modelCodes": chunk})).await?;
-            for p in j["products"].as_array().into_iter().flatten() {
-                if let Some(m) = p["modelCode"].as_str() {
-                    out.insert(m.to_string(), p["marketingName"].as_str().unwrap_or(m).to_string());
-                }
+            for p in j?["products"].as_array().into_iter().flatten() {
+                let Some(m) = p["modelCode"].as_str() else { continue };
+                let largest = parse_product(p).and_then(|pr| pr.largest().cloned());
+                out.insert(
+                    m.to_string(),
+                    Found {
+                        name: p["marketingName"].as_str().unwrap_or(m).to_string(),
+                        images: match largest {
+                            None => FoundImages::None,
+                            Some(i) if i.is_placeholder() => FoundImages::Placeholder,
+                            Some(_) => FoundImages::Real,
+                        },
+                    },
+                );
             }
         }
         Ok(out)
