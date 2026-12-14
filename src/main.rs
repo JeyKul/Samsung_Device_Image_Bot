@@ -50,6 +50,14 @@ async fn main() -> Result<()> {
     let bot = Arc::new(Bot {
         tg,
         samsung: samsung::Samsung::new(),
+        // bulk scans (/checkall patterns, the device finder) through their own VPN exit
+        scanner: match env("SCAN_PROXY") {
+            Some(p) => {
+                log::info!("bulk scans through {p}");
+                Some(samsung::Samsung::with_proxy(Some(&p)).with_context(|| format!("SCAN_PROXY {p}"))?)
+            }
+            None => None,
+        },
         db: db::Db::open(&db_path).with_context(|| format!("opening {db_path}"))?,
         cfg: Config { admins, public, check_every: Duration::from_secs(hours * 3600), channel, discover, inline_cache },
         inline_latest: Default::default(),

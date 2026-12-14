@@ -34,6 +34,9 @@ pub struct Config {
 pub struct Bot {
     pub tg: Telegram,
     pub samsung: Samsung,
+    /// The product API client for bulk scans (SCAN_PROXY: its own VPN exit, its
+    /// own rate limit pause); None: the same as `samsung`
+    pub scanner: Option<Samsung>,
     pub db: Db,
     pub cfg: Config,
     /// The newest inline query per user: older ones, typed over, are dropped
@@ -168,6 +171,20 @@ fn colours_line(codes: &[&String]) -> String {
 }
 
 impl Bot {
+    /// The product API client bulk scans use
+    fn scan_api(&self) -> &Samsung {
+        self.scanner.as_ref().unwrap_or(&self.samsung)
+    }
+
+    /// The product API clients, named for admins
+    fn api_clients(&self) -> Vec<(&'static str, &Samsung)> {
+        let mut v = vec![("lookups", &self.samsung)];
+        if let Some(s) = &self.scanner {
+            v.push(("scans", s));
+        }
+        v
+    }
+
     fn is_admin(&self, user: i64) -> bool {
         self.cfg.admins.contains(&user)
     }
@@ -516,11 +533,13 @@ impl Bot {
                 let (chats, models) = self.db.counts()?;
                 let last = self.db.get_meta("last_check")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                 let ago = if last == 0 { "never".to_string() } else { format!("{} min ago", (unix() - last) / 60) };
-                let api = match self.samsung.api_pause().await {
-                    Some(p) => format!("⏳ {}.\nLast error: <i>{}</i>", p.describe(), esc(&p.why)),
-                    None => "✅ answering.".to_string(),
-                };
-                let text = format!("{chats} chats watch {models} models. Last daily check: {ago}.\nProduct API: {api}");
+                let mut text = format!("{chats} chats watch {models} models. Last daily check: {ago}.");
+                for (name, api) in self.api_clients() {
+                    text += &match api.api_pause().await {
+                        Some(p) => format!("\nProduct API ({name}): ⏳ {}.\nLast error: <i>{}</i>", p.describe(), esc(&p.why)),
+                        None => format!("\nProduct API ({name}): ✅ answering."),
+                    };
+                }
                 self.tg.send_message(chat, &text, None).await
             }
             _ if private => self.tg.send_message(chat, "Unknown command. /help lists them.", None).await,
@@ -1089,15 +1108,15 @@ impl Bot {
             }
         }
         if pattern {
-            if let Some(p) = self.samsung.api_pause().await {
+            if let Some(p) = self.scan_api().api_pause().await {
                 let answers = if admin {
                     self.tg.send_message(chat, "⏳ The product API was paused; trying it once…", None).await?;
-                    self.samsung.probe_api(true).await
+                    self.scan_api().probe_api(true).await
                 } else {
-                    self.samsung.probe_api(false).await
+                    self.scan_api().probe_api(false).await
                 };
                 if !answers {
-                    let p = self.samsung.api_pause().await.unwrap_or(p);
+                    let p = self.scan_api().api_pause().await.unwrap_or(p);
                     let text = format!(
                         "⏳ {}. Lookups still work through Samsung's store; admins get a message when it's back.",
                         p.describe()
@@ -1121,23 +1140,31 @@ impl Bot {
     pub async fn api_monitor(self: Arc<Self>) {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            if self.samsung.api_pause().await.is_some() {
-                self.samsung.probe_api(false).await;
+            let mut texts = Vec::new();
+            let two = self.scanner.is_some();
+            for (name, api) in self.api_clients() {
+                if api.api_pause().await.is_some() {
+                    api.probe_api(false).await;
+                }
+                // with a scan VPN, say which exit it is
+                let which = if two { format!(" ({name})") } else { String::new() };
+                for event in api.take_api_events().await {
+                    texts.push(match event {
+                        ApiEvent::Limited(why) => format!(
+                            "⏳ Samsung stopped answering the product API{which}: a rate limit, most likely. The bot leaves it alone \
+                             and tries again after 10, 20, 40, then every 60 minutes; images still come from Samsung's store. \
+                             You'll get a message when it's back.\n<i>{}</i>",
+                            esc(&why)
+                        ),
+                        ApiEvent::Back(after) => {
+                            let m = after.as_secs() / 60;
+                            let took = if m >= 60 { format!("{} h {} min", m / 60, m % 60) } else { format!("{m} min") };
+                            format!("✅ Samsung's product API{which} answers again, after {took}.")
+                        }
+                    });
+                }
             }
-            for event in self.samsung.take_api_events().await {
-                let text = match event {
-                    ApiEvent::Limited(why) => format!(
-                        "⏳ Samsung stopped answering the product API: a rate limit, most likely. The bot leaves it alone \
-                         and tries again after 10, 20, 40, then every 60 minutes; images still come from Samsung's store. \
-                         You'll get a message when it's back.\n<i>{}</i>",
-                        esc(&why)
-                    ),
-                    ApiEvent::Back(after) => {
-                        let m = after.as_secs() / 60;
-                        let took = if m >= 60 { format!("{} h {} min", m / 60, m % 60) } else { format!("{m} min") };
-                        format!("✅ Samsung's product API answers again, after {took}. /checkall patterns work again.")
-                    }
-                };
+            for text in texts {
                 let mut to = self.cfg.admins.clone();
                 to.extend(self.db.approved().unwrap_or_default());
                 to.sort();
@@ -1189,7 +1216,7 @@ impl Bot {
         let t = std::time::Instant::now();
         // the wait message shows how far it is and what it found, every PROGRESS_EVERY
         let progress = std::sync::Mutex::new(FindProgress::default());
-        let mut search = std::pin::pin!(self.samsung.find_progress(&codes, Some(&progress)));
+        let mut search = std::pin::pin!(self.scan_api().find_progress(&codes, Some(&progress)));
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY);
         let found = loop {
             tokio::select! {
@@ -1307,7 +1334,7 @@ impl Bot {
 
     async fn discover_pattern(&self, pattern: &str) -> Result<usize> {
         let key = format!("discover_seeded:{pattern}");
-        let known = self.samsung.find(&Self::expand(pattern)).await?;
+        let known = self.scan_api().find(&Self::expand(pattern)).await?;
         self.note_released(&known);
         let seeded = self.db.get_meta(&key)?.is_some();
         let mut found = 0;

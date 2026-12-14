@@ -99,6 +99,7 @@ Settings (`.env`):
 | `TELEGRAM_BOT_TOKEN` | from @BotFather |
 | `ADMIN_USER_IDS` | comma-separated user IDs |
 | `PUBLIC` | `true`: anyone may use the bot; `false` (default): admins and allowed chats |
+| `SCAN_PROXY` | optional: a proxy with its own VPN exit (`http://127.0.0.1:8889`) for bulk scans, `/checkall` patterns and the device finder. They get their own product API session and rate limit pause, so a scan Samsung limits never touches normal lookups; nothing switches between the two |
 | `CHANNEL_ID` | your own channel (`@name` or `-100…` ID), always subscribed; with no channel and no subscribers the admins get the finds |
 | `DISCOVER` | device finder patterns, each `?` any digit; default `SM-S???B,SM-A???B,SM-M???B,SM-F???B,SM-X???,SM-X???B,SM-T???`; `OFF` to disable |
 | `INLINE_CACHE_CHAT` | chat (numeric ID) that inline-mode images are uploaded to once and deleted from again; default: the first admin |

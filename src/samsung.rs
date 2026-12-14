@@ -509,8 +509,17 @@ fn market_rank(code: &str) -> usize {
 
 impl Samsung {
     pub fn new() -> Self {
-        Samsung {
-            http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build().expect("HTTP client"),
+        Self::with_proxy(None).expect("HTTP client")
+    }
+
+    /// Through this proxy (http://host:port) instead of the system's (HTTPS_PROXY)
+    pub fn with_proxy(proxy: Option<&str>) -> Result<Self> {
+        let mut http = reqwest::Client::builder().timeout(Duration::from_secs(30));
+        if let Some(p) = proxy {
+            http = http.proxy(reqwest::Proxy::all(p).with_context(|| format!("proxy {p}"))?);
+        }
+        Ok(Samsung {
+            http: http.build()?,
             session: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
             korea: Mutex::new(None),
@@ -519,7 +528,7 @@ impl Samsung {
             scan_lock: Mutex::new(()),
             api_pause: Mutex::new(None),
             api_events: Mutex::new(Vec::new()),
-        }
+        })
     }
 
     async fn register(&self) -> Result<Session> {
