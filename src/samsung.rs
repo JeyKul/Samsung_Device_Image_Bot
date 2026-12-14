@@ -930,11 +930,16 @@ impl Samsung {
                     }
                 }
             }
-            let c = self.by_code(model).await?;
-            if !c.is_empty() {
-                return Ok(c);
+            // the product API last; it mostly fails now, which only means it found nothing
+            match self.by_code(model).await {
+                Ok(c) if !c.is_empty() => return Ok(c),
+                Ok(_) => {}
+                Err(e) => {
+                    log::debug!("product API {model}: {e:#}");
+                    return Ok(Colours::new());
+                }
             }
-            return self.default_colour(model).await;
+            return Ok(self.default_colour(model).await.unwrap_or_default());
         }
         // a full product code (SM-S918BZKWXSP) is one colour of its model (SM-S918B)
         let base = colour_in_code(model).map_or(model, |_| &model[..model.len() - 6]);
@@ -954,7 +959,6 @@ impl Samsung {
             Err(e) => log::debug!("store {base}: {e:#}"),
         }
         // the old way: the product API's default product, then its colour scan
-        let mut api_error = None;
         match self.default_colour(base).await {
             Ok(c) if !c.is_empty() => {
                 match self.api_scan(base).await {
@@ -965,10 +969,8 @@ impl Samsung {
                 return Ok(c);
             }
             Ok(_) => {}
-            Err(e) => {
-                log::debug!("product API {base}: {e:#}");
-                api_error = Some(e);
-            }
+            // it mostly fails now: the other ways below still answer
+            Err(e) => log::debug!("product API {base}: {e:#}"),
         }
         // the colour scan again, on the public store: only the colours written down
         // for the model (saved), all of them for a model never seen
@@ -997,10 +999,7 @@ impl Samsung {
                 }
             }
         }
-        match api_error {
-            Some(e) => Err(e),
-            None => Ok(Colours::new()),
-        }
+        Ok(Colours::new())
     }
 
     /// Colours of a model; `fresh` skips the cache (the watcher); `saved`, `name` as for lookup
